@@ -1,0 +1,24 @@
+{
+  "name": "@local/dsh-system-monitor",
+  "version": "1.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Customizable host CPU, memory, GPU, disk, network and battery readings in the DSH conversation header.",
+  "engines": { "dsh": "^0.3.0-rc.2" },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "metrics.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "build.mjs", "src", "test"],
+  "scripts": { "build": "node build.mjs", "test": "node build.mjs --check && node --test test/*.test.js" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-settings-general"]
+    }
+  }
+}

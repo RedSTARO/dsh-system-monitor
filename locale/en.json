@@ -1,0 +1,29 @@
+{
+  "meta": {
+    "title": "System monitor",
+    "description": "See host usage in the conversation header, with stacked upload and download speeds and battery level when available. Hover to preview live details, click or tap to pin, then press Esc or click outside to dismiss. Adjust refresh interval, display level, metrics and warnings in Settings → System monitor. Only owners can view readings."
+  },
+  "ui": {
+    "title": "System monitor", "appearance": "Refresh and display",
+    "details": "Host performance", "pinDetails": "Click to pin details", "closeDetails": "Close details",
+    "pinHint": "Click the bar to pin", "pinned": "Pinned", "updated": "Updated {time}", "cadence": "Refresh: {n} s",
+    "peak": "1 min peak: {n}%", "collecting": "Collecting samples…",
+    "available": "{amount} available", "free": "{amount} free", "usedTotal": "Used / total: {amount}",
+    "cpu": "CPU", "memory": "RAM", "gpu": "GPU", "disk": "Disk", "network": "Network", "battery": "Battery",
+    "charging": "Charging", "discharging": "Discharging", "full": "Full", "notCharging": "Not charging",
+    "lowBattery": "Low battery", "criticalBattery": "Very low battery",
+    "down": "Download", "up": "Upload", "high": "High usage", "critical": "Very high usage",
+    "loading": "Reading host usage…", "missing": "Unavailable", "retry": "Cannot read host usage. Retrying…",
+    "denied": "Only the host owner can view usage", "recovered": "Host readings restored",
+    "loadingShort": "Sampling…", "missingShort": "No data", "retryShort": "Retrying…", "deniedShort": "No access",
+    "frequency": "Refresh interval", "seconds": "{n} s", "detail": "Display level",
+    "compact": "Compact", "standard": "Standard", "detailed": "Detailed",
+    "compactHint": "Smaller text and tighter spacing with rings, labels and percentages.", "standardHint": "Usage rings, labels and percentages.",
+    "detailedHint": "Also show used and total memory and system disk space.",
+    "frequencyHint": "Updates pause in background tabs.",
+    "thresholdsHint": "Usage turns amber at the first value and red at the second. Battery warnings use the percentage depleted and pause while charging.",
+    "items": "Visible metrics", "narrow": "Keep at least one metric. CPU and RAM take priority in narrow windows. Click the bar to see hidden metrics.",
+    "thresholds": "Color thresholds", "early": "Early", "normal": "Default", "late": "Late", "off": "Off",
+    "local": "Saved in this browser", "notSaved": "Not saved. This page only.", "reset": "Reset defaults"
+  }
+}

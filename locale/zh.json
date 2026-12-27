@@ -1,0 +1,29 @@
+{
+  "meta": {
+    "title": "整机性能栏",
+    "description": "在会话顶部查看 DSH 主机占用、双行网速和电池电量。网速和电池仅在主机提供读数时显示。悬停预览实时详情，点击或轻触可固定，按 Esc 或点外部关闭。在「设置 → 整机性能栏」调整刷新间隔、显示等级、指标和变色阈值。仅主机所有者可查看。"
+  },
+  "ui": {
+    "title": "整机性能栏", "appearance": "刷新与显示",
+    "details": "主机性能", "pinDetails": "点击固定性能详情", "closeDetails": "关闭性能详情",
+    "pinHint": "点击性能栏固定", "pinned": "已固定", "updated": "{time} 更新", "cadence": "每 {n} 秒刷新",
+    "peak": "近 1 分钟峰值 {n}%", "collecting": "正在采集趋势…",
+    "available": "可用 {amount}", "free": "剩余 {amount}", "usedTotal": "已用 / 总量　{amount}",
+    "cpu": "CPU", "memory": "内存", "gpu": "GPU", "disk": "系统盘", "network": "网速", "battery": "电池",
+    "charging": "充电中", "discharging": "放电中", "full": "已充满", "notCharging": "未充电",
+    "lowBattery": "电量低", "criticalBattery": "电量极低",
+    "down": "下载", "up": "上传", "high": "占用较高", "critical": "占用很高",
+    "loading": "正在读取主机性能…", "missing": "暂不可用", "retry": "暂时无法获取读数，正在重试…",
+    "denied": "仅主机所有者可查看性能数据", "recovered": "主机读数已恢复",
+    "loadingShort": "采样中…", "missingShort": "暂无数据", "retryShort": "正在重试…", "deniedShort": "无访问权限",
+    "frequency": "刷新间隔", "seconds": "{n} 秒", "detail": "显示等级",
+    "compact": "精简", "standard": "标准", "detailed": "详细",
+    "compactHint": "缩小字号和间距，保留占用环、名称和百分比。", "standardHint": "显示占用环、名称和百分比。",
+    "detailedHint": "同时显示内存和系统盘已用量 / 总容量。",
+    "frequencyHint": "页面切到后台时暂停刷新。",
+    "thresholdsHint": "占用达到第一个值时变橙，第二个值时变红。电池按已消耗电量判断，充电时不提醒。",
+    "items": "显示指标", "narrow": "至少保留一项。空间不足时优先显示 CPU 和内存，点击性能栏可查看折叠的指标。",
+    "thresholds": "变色阈值", "early": "灵敏", "normal": "默认", "late": "较高", "off": "关闭变色",
+    "local": "自动保存在此浏览器", "notSaved": "无法保存，仅本页生效", "reset": "恢复默认"
+  }
+}
