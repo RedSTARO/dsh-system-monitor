@@ -12,6 +12,8 @@
     "cpu": "CPU", "memory": "RAM", "gpu": "GPU", "disk": "Disk", "network": "Network", "battery": "Battery",
     "charging": "Charging", "discharging": "Discharging", "full": "Full", "notCharging": "Not charging",
     "lowBattery": "Low battery", "criticalBattery": "Very low battery",
+    "batteryReload": "Reload required", "batteryUnreadable": "No host battery reading",
+    "batteryReloadHint": "The host has not loaded battery monitoring yet. In Plugins → System monitor, switch the plugin off and back on. If this message remains, restart the DSH service.",
     "down": "Download", "up": "Upload", "high": "High usage", "critical": "Very high usage",
     "loading": "Reading host usage…", "missing": "Unavailable", "retry": "Cannot read host usage. Retrying…",
     "denied": "Only the host owner can view usage", "recovered": "Host readings restored",

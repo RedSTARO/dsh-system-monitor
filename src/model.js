@@ -77,6 +77,14 @@ export function networkRates(data) {
   }));
 }
 
+// A pre-1.4 host omits the field. Current hosts always send it, using null
+// when the system battery cannot be read. A pending/failed request is neither.
+export function batteryIssue(data) {
+  if (!data) return null;
+  if (!Object.hasOwn(data, 'battery')) return 'batteryReload';
+  return data.battery == null ? 'batteryUnreadable' : null;
+}
+
 export function available(key, state) {
   if (key === 'gpu') return state.hasGpu !== false;
   if (key === 'network') return state.hasNetwork !== false;

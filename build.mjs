@@ -1,4 +1,4 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { open, readFile, rename, unlink } from 'node:fs/promises';
 import { Script } from 'node:vm';
 
 const read = name => readFile(new URL(name, import.meta.url), 'utf8');
@@ -18,8 +18,17 @@ ${[model, view].join('\n').replace(/^export /gm, '')}
 });
 `;
 new Script(client, { filename: 'client.js' });
-if (process.argv.includes('--check')) {
-  if (await read('client.js') !== client) throw new Error('Rebuild client.js with npm run build');
-} else {
-  await writeFile(new URL('client.js', import.meta.url), client);
+const current = await read('client.js').catch(error => { if (error.code !== 'ENOENT') throw error; });
+if (current !== client) {
+  if (process.argv.includes('--check')) throw new Error('Rebuild client.js with npm run build');
+  // A linked installation may be reading the previous client during a build.
+  const temp = new URL(`.client-${process.pid}.tmp`, import.meta.url);
+  const file = await open(temp, 'wx');
+  try {
+    try { await file.writeFile(client); } finally { await file.close(); }
+    await rename(temp, new URL('client.js', import.meta.url));
+  } catch (error) {
+    await unlink(temp);
+    throw error;
+  }
 }

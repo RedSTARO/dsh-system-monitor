@@ -12,6 +12,8 @@
     "cpu": "CPU", "memory": "内存", "gpu": "GPU", "disk": "系统盘", "network": "网速", "battery": "电池",
     "charging": "充电中", "discharging": "放电中", "full": "已充满", "notCharging": "未充电",
     "lowBattery": "电量低", "criticalBattery": "电量极低",
+    "batteryReload": "需重载插件", "batteryUnreadable": "主机未读到电量",
+    "batteryReloadHint": "主机端还未加载电池采样。请在「插件 → 整机性能栏」中关闭再启用该插件。若仍提示重载，请重启 DSH 服务。",
     "down": "下载", "up": "上传", "high": "占用较高", "critical": "占用很高",
     "loading": "正在读取主机性能…", "missing": "暂不可用", "retry": "暂时无法获取读数，正在重试…",
     "denied": "仅主机所有者可查看性能数据", "recovered": "主机读数已恢复",

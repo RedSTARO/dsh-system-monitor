@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { apply } from '../index.js';
+import { apply, inject } from '../index.js';
 import { capacity, cpuPercent, cpuTimes, createSampler, gpuPercent, memoryInfo,
   networkCounters, networkRate, readBattery } from '../metrics.js';
 
@@ -131,8 +131,12 @@ test('failed reads are not cached as a permanent rejection', async () => {
 });
 
 test('the read-only route returns only aggregate data and forbids browser caching', async () => {
-  let route;
-  apply({ connection: { fetch: { register: r => { route = r; } } } });
+  assert.deepEqual(inject, ['connection']);
+  let route, unload;
+  apply({
+    effect(start) { unload = start(); },
+    connection: { fetch: { register(r) { route = r; return async () => { route = undefined; }; } } },
+  });
   assert.equal(route.path, '/api/local-system-monitor');
   assert.deepEqual(route.methods, ['GET']);
   const response = await route.fetch();
@@ -146,4 +150,10 @@ test('the read-only route returns only aggregate data and forbids browser cachin
   for (const size of [data.disk, data.memory]) {
     if (size) assert.deepEqual(Object.keys(size).sort(), ['percent', 'total', 'used']);
   }
+  const retired = route;
+  const late = retired.fetch();
+  await unload();
+  assert.equal(route, undefined);
+  assert.equal((await late).status, 503);
+  assert.equal((await retired.fetch()).status, 503);
 });

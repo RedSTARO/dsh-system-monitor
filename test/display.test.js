@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createPreferences, preferences, storageKey, defaults, metrics, tone, capacityText,
-  speed, networkRates, available, reading, placement, layout, createFeed,
+  speed, networkRates, available, batteryIssue, reading, placement, layout, createFeed,
 } from '../src/model.js';
 import en from '../locale/en.json' with { type: 'json' };
 import zh from '../locale/zh.json' with { type: 'json' };
@@ -67,6 +67,19 @@ test('battery is selectable independently, without overriding existing visible m
   assert.equal(available('battery', { data: {} }), false);
   assert.equal(available('battery', { data: { battery: null } }), false);
   assert.equal(available('battery', { data: { battery: { percent: 0 } } }), true);
+});
+
+test('a stale host needs a reload, not a missing-battery warning; a fresh sample clears the hint', () => {
+  const legacy = { cpu: 33, gpu: 0, warming: false };
+  assert.equal(batteryIssue(undefined), null);
+  assert.equal(batteryIssue(legacy), 'batteryReload');
+  assert.equal(batteryIssue({ ...legacy, battery: null }), 'batteryUnreadable');
+  for (const percent of [0, 100]) {
+    assert.equal(batteryIssue({ ...legacy, battery: { percent } }), null);
+  }
+  for (const key of ['batteryReload', 'batteryReloadHint', 'batteryUnreadable']) {
+    assert.ok(zh.ui[key] && en.ui[key]);
+  }
 });
 
 test('network uses the upload row first, including zero, warm-up and unavailable readings', () => {

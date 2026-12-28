@@ -22,4 +22,10 @@
 
 页面隐藏时暂停刷新；刚打开或长时间暂停后，CPU 和网速会先等一次短采样。趋势来自当前浏览器最近 60 秒的有效采样（不足一分钟按已有数据计算），收集到 4 个有效点后绘图。只在内存中暂存，不写入本地存储。切到后台或采样中断时清空。主机按需读取，同一时刻的多个请求共享采样。只通过 DSH 自身的已认证接口向所有者返回汇总读数和充放电状态，不上传第三方，也不会向模型发送读数。
 
-目标环境：DSH Web 0.3.0-rc.2。使用 `conversation.session.header.utilities`、`settings.section` 和 `settings.section.icon`。本地源码位于 `src/` 和 `locale/`，修改后运行 `npm run build` 生成 `client.js`，再用 `npm test` 检查构建一致性、布局选择、设置、采样和轮询。
+## 维护
+
+目标环境：DSH Web `0.3.0-rc.2` 和 `0.4.0-rc.1`。无需其他本地插件。主机入口只在 DSH 的 `connection.fetch` 注册 `GET /api/local-system-monitor`，每次挂载独立采样，卸载时撤销路由并丢弃迟到的数据。客户端只注册 `conversation.session.header.utilities`、`settings.section` 和 `settings.section.icon`，通过 `conversation.view` 公开列表估算页签占用，不要求其他插件提供固定数量的页签。
+
+修改 `src/` 或 `locale/` 后在本目录运行 `npm run build`，校验成功后才原子替换 `client.js`。`node build.mjs --check` 只检查产物；`npm test` 还会验证注册与释放、窄屏显示、设置、采样和轮询。电池字段缺失表示主机还没加载对应采样逻辑，值为 `null` 表示主机没有可用读数，不能把两者当成 0%。
+
+将 `DSH_INSTALL_DIR` 指向要验证的 CLI 包目录，可额外用该发行版的 Connection、槽位注册表、会话和设置组件验证实际构建物。测试不连接正在使用的 DSH 服务。

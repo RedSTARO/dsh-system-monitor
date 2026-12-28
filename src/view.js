@@ -1,5 +1,5 @@
 import { storageKey, intervals, levels, metrics, thresholds, defaults, createPreferences, createFeed,
-  available, reading, remainingText, networkRates, placement, layout, createDisclosure, detailPosition, usageTrend } from './model.js';
+  available, batteryIssue, reading, remainingText, networkRates, placement, layout, createDisclosure, detailPosition, usageTrend } from './model.js';
 
 const ns = 'local-system-monitor';
 const header = 'conversation.session.header.utilities';
@@ -216,6 +216,8 @@ export function monitorPlugin(React, dictionaries, css) {
   function Controls({ t, state, settings, update }) {
     const { prefs, writable } = settings;
     const { level, seconds, visible, colors } = prefs;
+    const issue = batteryIssue(state.data);
+    const showReloadHint = issue === 'batteryReload' && visible.includes('battery');
     const ids = React.useId();
     return h('div', { className: 'dsm-controls' },
       h('h3', null, t('appearance')),
@@ -235,15 +237,18 @@ export function monitorPlugin(React, dictionaries, css) {
           const checked = visible.includes(key);
           const locked = checked && visible.length === 1;
           const { text, amount, power, status } = reading(key, state.data, colors);
+          const description = key === 'battery' && showReloadHint ? `${ids}-battery ${ids}-reload` : `${ids}-${key}`;
           return h('label', { className: 'dsm-option', key },
             h('input', { type: 'checkbox', checked, disabled: locked, 'aria-label': t(key),
-              'aria-describedby': `${ids}-${key}`, onChange: () =>
+              'aria-describedby': description, onChange: () =>
               update({ visible: checked ? visible.filter(k => k !== key) : [...visible, key] }) }),
             h('span', null, t(key)), h('span', { className: 'dsm-detail', id: `${ids}-${key}`, 'data-tone': status },
-              !state.data ? '—' : !available(key, state) ? t('missing') : key === 'network' ? traffic(networkRates(state.data), t) :
+              !state.data ? '—' : key === 'battery' && issue ? t(issue) :
+              !available(key, state) ? t('missing') : key === 'network' ? traffic(networkRates(state.data), t) :
                 h(React.Fragment, null, (amount || power) && h('span', { className: 'dsm-amount' }, amount || t(power)),
                   h('span', { className: 'dsm-number' }, text))));
         })),
+      showReloadHint && h('p', { id: `${ids}-reload`, className: 'dsm-help', role: 'status' }, t('batteryReloadHint')),
       h('p', { className: 'dsm-help', id: `${ids}-help` }, t('narrow')),
       state.message && h('p', { className: 'dsm-help', role: 'status' }, t(state.message)),
       h('div', { className: 'dsm-footer' },
