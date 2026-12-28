@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "System monitor",
-    "description": "See host usage in the conversation header, with stacked upload and download speeds and battery level when available. Hover to preview live details, click or tap to pin, then press Esc or click outside to dismiss. Adjust refresh interval, display level, metrics and warnings in Settings → System monitor. Only owners can view readings."
+    "description": "See host usage, upload and download speeds and battery level in the conversation header. Hover to preview details or click to pin. The host shares the refresh interval, display level, metrics and warnings across devices using the same profile. Only owners can view readings or change settings."
   },
   "ui": {
     "title": "System monitor", "appearance": "Refresh and display",
@@ -24,6 +24,9 @@
     "thresholdsHint": "Usage turns amber at the first value and red at the second. Battery warnings use the percentage depleted and pause while charging.",
     "items": "Visible metrics", "narrow": "Keep at least one metric. CPU and RAM take priority in narrow windows. Click the bar to see hidden metrics.",
     "thresholds": "Color thresholds", "early": "Early", "normal": "Default", "late": "Late", "off": "Off",
-    "local": "Saved in this browser", "notSaved": "Not saved. This page only.", "reset": "Reset defaults"
+    "hostScope": "Changes save automatically on the host and sync to all devices using this profile.",
+    "loadingPrefs": "Reading host settings…", "shared": "Using host defaults", "saving": "Saving on the host…", "saved": "Saved on the host",
+    "prefsUnavailable": "Cannot read host settings. Retrying…", "notSaved": "Could not confirm the save. Previous settings restored. Please try again.",
+    "conflict": "Another device changed the settings. Latest values loaded. Please try again.", "reset": "Reset defaults"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-system-monitor",
-  "version": "1.5.0-windows.1",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "description": "Customizable host CPU, memory, GPU, disk, network and battery readings in the DSH conversation header.",
@@ -11,7 +11,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "metrics.js", "windows.js", "windows.cs", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "build.mjs", "src", "test"],
+  "files": ["index.js", "metrics.js", "settings.js", "windows.js", "windows.cs", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "build.mjs", "src", "test"],
   "scripts": { "build": "node build.mjs", "test": "node build.mjs --check && node --test test/*.test.js" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },

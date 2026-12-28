@@ -130,16 +130,21 @@ test('failed reads are not cached as a permanent rejection', async () => {
     network: null, battery: null, gpu: null, hasNetwork: false, warming: false });
 });
 
-test('the read-only route returns only aggregate data and forbids browser caching', async t => {
-  let route;
-  apply({ effect: setup => t.after(setup()), connection: { fetch: { register: r => { route = r; } } } });
+test('the read-only route returns aggregate data and display settings without caching either', async t => {
+  const routes = new Map();
+  await apply({ effect: setup => t.after(setup()), profileContext: { name: 'test' },
+    storageDomain: { open: async spec => ({ global: { get: () => spec.global.initial }, close() {} }) },
+    connection: { fetch: { register: r => routes.set(r.path, r) } } });
+  const route = routes.get('/api/local-system-monitor');
   assert.equal(route.path, '/api/local-system-monitor');
   assert.deepEqual(route.methods, ['GET']);
   const response = await route.fetch();
   assert.equal(response.status, 200);
   assert.match(response.headers.get('Cache-Control'), /no-store/);
   const data = await response.json();
-  assert.deepEqual(Object.keys(data).sort(), ['battery', 'cpu', 'disk', 'gpu', 'hasNetwork', 'memory', 'network', 'warming']);
+  assert.deepEqual(Object.keys(data).sort(), ['battery', 'cpu', 'disk', 'display', 'gpu', 'hasNetwork', 'memory', 'network', 'warming']);
+  assert.equal(data.display.revision, 0);
+  assert.equal(data.display.prefs.seconds, 2);
   if (data.battery) assert.deepEqual(Object.keys(data.battery).sort(), ['percent', 'status']);
   assert.equal(data.cpu, null);
   assert.equal(data.network, null);

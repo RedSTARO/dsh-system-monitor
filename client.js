@@ -2,47 +2,112 @@
 window.__ModuleLoader__.load({
   id: "@local/dsh-system-monitor",
   factory(require) {
-// These are per-browser presentation choices, not Host configuration. A phone
-// and a wide monitor looking at the same DSH instance can use different layouts.
-const storageKey = 'dsh.systemMonitor.display.v1';
+// Shared by the host and the generated client. Only these four fields may be
+// stored. Width-dependent folding and measurements never enter this record.
 const intervals = [1, 2, 3, 5];
 const levels = ['compact', 'standard', 'detailed'];
 const metrics = ['cpu', 'memory', 'gpu', 'disk', 'network', 'battery'];
 const thresholds = { early: [70, 90], normal: [80, 95], late: [90, 98], off: null };
 const defaults = { seconds: 2, level: 'standard', visible: metrics, colors: 'normal' };
 
+const fields = {
+  seconds: n => intervals.includes(n),
+  level: value => levels.includes(value),
+  visible: keys => Array.isArray(keys) && keys.length > 0 && keys.length <= metrics.length &&
+    keys.every(key => metrics.includes(key)) && new Set(keys).size === keys.length,
+  colors: value => typeof value === 'string' && Object.hasOwn(thresholds, value),
+};
+
+function validDisplay(value, partial = false) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return (partial ? keys.length > 0 : keys.length === Object.keys(fields).length) &&
+    keys.every(k => Object.hasOwn(fields, k) && fields[k](value[k]));
+}
+
+function validSnapshot(value) {
+  return value != null && Object.keys(value).length === 2 && Number.isSafeInteger(value.revision) &&
+    value.revision >= 0 && validDisplay(value.prefs);
+}
+
 function preferences(input) {
   const visible = metrics.filter(key => Array.isArray(input?.visible) && input.visible.includes(key));
   return {
-    seconds: intervals.includes(input?.seconds) ? input.seconds : defaults.seconds,
-    level: levels.includes(input?.level) ? input.level : defaults.level,
+    seconds: fields.seconds(input?.seconds) ? input.seconds : defaults.seconds,
+    level: fields.level(input?.level) ? input.level : defaults.level,
     visible: visible.length ? visible : defaults.visible,
-    colors: typeof input?.colors === 'string' && Object.hasOwn(thresholds, input.colors) ? input.colors : defaults.colors,
+    colors: fields.colors(input?.colors) ? input.colors : defaults.colors,
   };
 }
 
-function createPreferences(storage) {
+
+// Display preferences are shared by all owner pages of this host profile. A
+// pending edit previews immediately; only a host acknowledgement confirms it.
+function createPreferences(save, readLegacy = () => null) {
   const listeners = new Set();
-  function load() {
-    try { return { prefs: preferences(JSON.parse(storage().getItem(storageKey))), writable: true }; }
-    catch { return { prefs: defaults, writable: false }; }
-  }
-  let state = load();
-  function publish(next) {
-    state = next;
+  const lifetime = new AbortController();
+  let state = { prefs: defaults, status: 'loadingPrefs', ready: false };
+  let confirmed, queued, saving = false;
+  function publish(prefs, status, ready = true) {
+    state = { prefs, status, ready };
     for (const notify of listeners) notify();
+  }
+  async function flush() {
+    saving = true;
+    try {
+      while (queued && !lifetime.signal.aborted) {
+        const patch = queued;
+        queued = undefined;
+        const revision = confirmed.revision;
+        const result = await save({ revision, patch }, lifetime.signal);
+        if (lifetime.signal.aborted) return;
+        if (!validSnapshot(result.display) || ![200, 409].includes(result.status) ||
+            (result.status === 200 && result.display.revision !== revision + 1)) throw Error('Save failed');
+        if (result.display.revision >= confirmed.revision) confirmed = result.display;
+        if (result.status === 409 || confirmed.revision > result.display.revision) {
+          queued = undefined;
+          publish(confirmed.prefs, 'conflict');
+          return;
+        }
+      }
+      if (!lifetime.signal.aborted) publish(confirmed.prefs, 'saved');
+    } catch {
+      queued = undefined;
+      if (!lifetime.signal.aborted) publish(confirmed.prefs, 'notSaved');
+    } finally { saving = false; }
+  }
+  function update(patch) {
+    if (!state.ready || lifetime.signal.aborted || !validDisplay(patch, true)) return;
+    queued = { ...queued, ...patch };
+    publish(preferences({ ...state.prefs, ...patch }), 'saving');
+    if (!saving) return flush();
+  }
+  function receive(display) {
+    if (lifetime.signal.aborted) return;
+    if (!validSnapshot(display)) {
+      if (!saving && state.ready) publish(state.prefs, 'prefsUnavailable', false);
+      else if (!confirmed && state.status === 'loadingPrefs') publish(defaults, 'prefsUnavailable', false);
+      return;
+    }
+    if (confirmed && (display.revision < confirmed.revision ||
+        (display.revision === confirmed.revision && state.ready))) return;
+    const first = !confirmed;
+    confirmed = display;
+    if (saving) return;
+    publish(display.prefs, display.revision ? 'saved' : 'shared');
+    if (first && display.revision === 0) {
+      // v1.4 and earlier: read the one old key only on an uninitialized host.
+      // Never persist new edits to the browser, even when the host is offline.
+      let old;
+      try { old = JSON.parse(readLegacy()); } catch { return; }
+      if (validDisplay(old, true)) return update(preferences(old));
+    }
   }
   return {
     snapshot: () => state,
     subscribe(notify) { listeners.add(notify); return () => listeners.delete(notify); },
-    reload() { publish(load()); },
-    update(patch) {
-      const prefs = preferences({ ...state.prefs, ...patch });
-      let writable = true;
-      try { storage().setItem(storageKey, JSON.stringify(prefs)); }
-      catch { writable = false; }
-      publish({ prefs, writable });
-    },
+    receive, update,
+    dispose() { lifetime.abort(); listeners.clear(); queued = undefined; },
   };
 }
 
@@ -224,9 +289,9 @@ function detailPosition(rect, viewport, pointerX) {
     ...(flip ? { bottom: viewport.height - rect.top + gap } : { top: rect.bottom + gap }) };
 }
 
-// A single cancellable loop serves all readers. A refreshed interval replaces
-// the pending wait, whereas changing a display option does not touch the wire.
-function createFeed(read, visibility, initialSeconds) {
+// One cancellable poll for readings and settings. Discard superseded reads
+// before either the trend history or the shared preferences see their result.
+function createFeed(read, visibility, initialSeconds, receiveDisplay) {
   const listeners = new Set();
   let state = { message: 'loading' };
   let seconds = initialSeconds;
@@ -250,6 +315,7 @@ function createFeed(read, visibility, initialSeconds) {
       const data = await read(controller.signal);
       if (request !== controller) return;
       if (typeof data?.warming !== 'boolean') throw new Error('Invalid sample');
+      receiveDisplay?.(data.display);
       hasGpu ||= data.gpu != null;
       hasNetwork ||= data.hasNetwork;
       const updated = Date.now();
@@ -258,6 +324,7 @@ function createFeed(read, visibility, initialSeconds) {
     } catch (error) {
       if (request !== controller) return;
       const denied = error?.status === 401 || error?.status === 403;
+      receiveDisplay?.(null);
       publish({ message: denied ? 'denied' : 'retry', failed: true, hasGpu, hasNetwork });
     } finally {
       if (request === controller) {
@@ -313,6 +380,16 @@ async function readSample(signal) {
   });
   if (!response.ok) throw Object.assign(new Error('Sample unavailable'), { status: response.status });
   return response.json();
+}
+
+async function saveDisplay(change, signal) {
+  const response = await fetch('/api/local-system-monitor/preferences', {
+    method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
+    headers: { 'Content-Type': 'application/json', 'X-DSH-Monitor': '1' }, body: JSON.stringify(change),
+  });
+  if (!response.ok && response.status !== 409) throw Error('Save failed');
+  return { status: response.status, display: await response.json() };
 }
 
 function monitorPlugin(React, dictionaries, css) {
@@ -517,11 +594,12 @@ function monitorPlugin(React, dictionaries, css) {
   }
 
   function Controls({ t, state, settings, update }) {
-    const { prefs, writable } = settings;
+    const { prefs, status, ready } = settings;
     const { level, seconds, visible, colors } = prefs;
     const ids = React.useId();
-    return h('div', { className: 'dsm-controls' },
+    return h('fieldset', { className: 'dsm-controls', disabled: !ready, 'aria-label': t('title') },
       h('h3', null, t('appearance')),
+      h('p', { className: 'dsm-help dsm-scope' }, t('hostScope')),
       h('div', { className: 'dsm-card' },
         choices(t, ids, 'frequency', intervals, seconds, seconds => update({ seconds }), 'frequencyHint'),
         choices(t, ids, 'detail', levels, level, level => update({ level }), `${level}Hint`),
@@ -550,22 +628,18 @@ function monitorPlugin(React, dictionaries, css) {
       h('p', { className: 'dsm-help', id: `${ids}-help` }, t('narrow')),
       state.message && h('p', { className: 'dsm-help', role: 'status' }, t(state.message)),
       h('div', { className: 'dsm-footer' },
-        h('span', { role: 'status' }, t(writable ? 'local' : 'notSaved')),
-        h('button', { type: 'button', onClick: () => update(defaults) }, t('reset'))));
+        h('span', { role: 'status', 'aria-live': 'polite' }, t(status)),
+        h('button', { type: 'button', disabled: status === 'saving', onClick: () => update(defaults) }, t('reset'))));
   }
 
   return {
     inject: ['slots', 'locale'],
     apply(ctx) {
       ctx.effect(() => ctx.locale.register(ns, dictionaries));
-      const prefs = createPreferences(() => window.localStorage);
-      const feed = createFeed(readSample, document, prefs.snapshot().prefs.seconds);
+      const prefs = createPreferences(saveDisplay, () => window.localStorage.getItem('dsh.systemMonitor.display.v1'));
+      ctx.effect(() => prefs.dispose);
+      const feed = createFeed(readSample, document, defaults.seconds, prefs.receive);
       ctx.effect(() => prefs.subscribe(() => feed.setSeconds(prefs.snapshot().prefs.seconds)));
-      ctx.effect(() => {
-        const changed = event => { if (event.key === storageKey || event.key === null) prefs.reload(); };
-        window.addEventListener('storage', changed);
-        return () => window.removeEventListener('storage', changed);
-      });
 
       const views = {
         subscribe: notify => ctx.slots.subscribe('conversation.view', notify),
@@ -620,6 +694,6 @@ function monitorPlugin(React, dictionaries, css) {
   };
 }
 
-    return monitorPlugin(require('react'), {"en":{"title":"System monitor","appearance":"Refresh and display","details":"Host performance","pinDetails":"Click to pin details","closeDetails":"Close details","pinHint":"Click the bar to pin","pinned":"Pinned","updated":"Updated {time}","cadence":"Refresh: {n} s","peak":"1 min peak: {n}%","collecting":"Collecting samples…","available":"{amount} available","free":"{amount} free","usedTotal":"Used / total: {amount}","cpu":"CPU","memory":"RAM","gpu":"GPU","disk":"Disk","network":"Network","battery":"Battery","charging":"Charging","discharging":"Discharging","full":"Full","notCharging":"Not charging","lowBattery":"Low battery","criticalBattery":"Very low battery","down":"Download","up":"Upload","high":"High usage","critical":"Very high usage","loading":"Reading host usage…","missing":"Unavailable","retry":"Cannot read host usage. Retrying…","denied":"Only the host owner can view usage","recovered":"Host readings restored","loadingShort":"Sampling…","missingShort":"No data","retryShort":"Retrying…","deniedShort":"No access","frequency":"Refresh interval","seconds":"{n} s","detail":"Display level","compact":"Compact","standard":"Standard","detailed":"Detailed","compactHint":"Smaller text and tighter spacing with rings, labels and percentages.","standardHint":"Usage rings, labels and percentages.","detailedHint":"Also show used and total memory and system disk space.","frequencyHint":"Updates pause in background tabs.","thresholdsHint":"Usage turns amber at the first value and red at the second. Battery warnings use the percentage depleted and pause while charging.","items":"Visible metrics","narrow":"Keep at least one metric. CPU and RAM take priority in narrow windows. Click the bar to see hidden metrics.","thresholds":"Color thresholds","early":"Early","normal":"Default","late":"Late","off":"Off","local":"Saved in this browser","notSaved":"Not saved. This page only.","reset":"Reset defaults"},"zh":{"title":"整机性能栏","appearance":"刷新与显示","details":"主机性能","pinDetails":"点击固定性能详情","closeDetails":"关闭性能详情","pinHint":"点击性能栏固定","pinned":"已固定","updated":"{time} 更新","cadence":"每 {n} 秒刷新","peak":"近 1 分钟峰值 {n}%","collecting":"正在采集趋势…","available":"可用 {amount}","free":"剩余 {amount}","usedTotal":"已用 / 总量　{amount}","cpu":"CPU","memory":"内存","gpu":"GPU","disk":"系统盘","network":"网速","battery":"电池","charging":"充电中","discharging":"放电中","full":"已充满","notCharging":"未充电","lowBattery":"电量低","criticalBattery":"电量极低","down":"下载","up":"上传","high":"占用较高","critical":"占用很高","loading":"正在读取主机性能…","missing":"暂不可用","retry":"暂时无法获取读数，正在重试…","denied":"仅主机所有者可查看性能数据","recovered":"主机读数已恢复","loadingShort":"采样中…","missingShort":"暂无数据","retryShort":"正在重试…","deniedShort":"无访问权限","frequency":"刷新间隔","seconds":"{n} 秒","detail":"显示等级","compact":"精简","standard":"标准","detailed":"详细","compactHint":"缩小字号和间距，保留占用环、名称和百分比。","standardHint":"显示占用环、名称和百分比。","detailedHint":"同时显示内存和系统盘已用量 / 总容量。","frequencyHint":"页面切到后台时暂停刷新。","thresholdsHint":"占用达到第一个值时变橙，第二个值时变红。电池按已消耗电量判断，充电时不提醒。","items":"显示指标","narrow":"至少保留一项。空间不足时优先显示 CPU 和内存，点击性能栏可查看折叠的指标。","thresholds":"变色阈值","early":"灵敏","normal":"默认","late":"较高","off":"关闭变色","local":"自动保存在此浏览器","notSaved":"无法保存，仅本页生效","reset":"恢复默认"}}, "/* DSH 0.3 has no trailing slot in its View row. Mark the documented main\n   conversation boundary and our own title-row cursor as CSS anchors. The\n   transparent measuring box follows both sidebars without modifying the\n   header, moving the tabs or assuming a browser/window top offset. */\n[data-slot=\"main.conversation\"] [data-conversation-content]:not([data-conversation-content] [data-conversation-content]) {\n  anchor-name: --dsm-content;\n}\n.dsm-head {\n  anchor-name: --dsm-cursor;\n  display: inline-flex;\n  align-self: center;\n  align-items: center;\n  min-width: 1px;\n  min-height: 1px;\n  flex: none;\n}\n.dsm-space {\n  position: fixed;\n  inset: 0 100% 100% 0;\n  left: anchor(--dsm-content left, 0px);\n  right: anchor(--dsm-content right, 100%);\n  top: anchor(--dsm-cursor center, 100%);\n  bottom: anchor(--dsm-content top, 100%);\n  min-width: 0;\n  pointer-events: none;\n  z-index: 2;\n}\n.dsm-space .dsm-readings {\n  position: absolute;\n  bottom: 2px;\n  pointer-events: auto;\n}\n.dsm-readings, .dsm-page, .dsm-popover {\n  --dsm-ink: var(--dsw-alias-label-primary);\n  --dsm-muted: var(--dsw-alias-label-secondary);\n  --dsm-line: var(--dsw-alias-border-l1);\n  --dsm-hover: color-mix(in srgb, var(--dsm-ink) 6%, transparent);\n  --dsm-accent: color-mix(in srgb, var(--dsw-alias-state-success-primary) 68%, var(--dsm-ink));\n  box-sizing: border-box;\n  font-family: inherit;\n  font-size: 13px;\n  font-variant-numeric: tabular-nums;\n  line-height: 1.4;\n  color: var(--dsm-ink);\n  -webkit-app-region: no-drag;\n}\n.dsm-readings {\n  appearance: none;\n  border: none;\n  border-radius: 8px;\n  background: transparent;\n  display: inline-flex;\n  gap: 14px;\n  align-items: center;\n  width: max-content;\n  height: 30px;\n  padding: 0 6px;\n  font-weight: 500;\n  white-space: nowrap;\n  cursor: pointer;\n}\n.dsm-readings:hover, .dsm-readings:active, .dsm-readings[aria-expanded=true], .dsm-close:hover,\n.dsm-controls button:hover, .dsm-option:not(:has(:disabled)):hover, .dsm-choices label:hover span {\n  background: var(--dsm-hover);\n}\n.dsm-readings:focus-visible, .dsm-close:focus-visible, .dsm-popover:focus-visible,\n.dsm-page :focus-visible, .dsm-choices input:focus-visible + span {\n  outline: 2px solid var(--dsw-alias-brand-primary);\n  outline-offset: 1px;\n}\n.dsm-item, .dsm-rate, .dsm-net, .dsm-detail {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n.dsm-net { flex-direction: column; align-items: stretch; gap: 0; }\n.dsm-rate { gap: 2px; min-width: 81px; white-space: nowrap; }\n.dsm-rate-value { margin-inline-start: auto; }\n.dsm-readings .dsm-net { line-height: 14px; }\n.dsm-rate svg, .dsm-label, .dsm-notice, .dsm-amount { color: var(--dsm-muted); }\n.dsm-rate svg { flex: none; }\n.dsm-number { min-width: 2.65em; font-weight: 600; text-align: right; }\n.dsm-amount { font-size: 12px; white-space: nowrap; font-weight: 400; }\n.dsm-track { stroke: var(--dsm-ink); stroke-opacity: .32; }\n.dsm-item[data-tone] > svg { flex: none; color: var(--dsm-tone, var(--dsm-muted)); }\n:is(.dsm-item, .dsm-usage)[data-tone=normal] { --dsm-tone: var(--dsm-accent); }\n:is(.dsm-item, .dsm-detail, .dsm-usage)[data-tone=high] {\n  --dsm-tone: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 70%, var(--dsm-ink));\n}\n:is(.dsm-item, .dsm-detail, .dsm-usage)[data-tone=critical] {\n  --dsm-tone: color-mix(in srgb, var(--dsw-alias-state-error-primary) 70%, var(--dsm-ink));\n}\n:is(.dsm-item, .dsm-detail, .dsm-usage):is([data-tone=high], [data-tone=critical]) .dsm-number {\n  color: color-mix(in srgb, var(--dsm-tone) 75%, var(--dsm-ink));\n}\n.dsm-readings:is([data-level=compact], [data-level=mini]) { gap: 8px; padding: 0 3px; font-size: 12px; }\n.dsm-readings[data-level=compact] .dsm-item { gap: 3px; }\n/* Folded narrow rows keep the ring: label above, ring beside the number. */\n.dsm-readings[data-level=mini] .dsm-item {\n  display: grid;\n  grid-template-areas: \"label label\" \"ring number\";\n  justify-items: center;\n  gap: 0 3px;\n  line-height: 14px;\n}\n.dsm-readings[data-level=mini] .dsm-label { grid-area: label; font-size: 11px; }\n.dsm-readings[data-level=mini] .dsm-item > svg { grid-area: ring; }\n.dsm-readings[data-level=mini] .dsm-number { grid-area: number; text-align: center; }\n.dsm-sr, .dsm-choices input {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  padding: 0;\n  border: 0;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n.dsm-sr { position: fixed; top: 0; left: 0; pointer-events: none; }\n/* Both hover and click use this one non-modal, viewport-bounded surface. */\n.dsm-float {\n  position: fixed;\n  z-index: 100;\n  pointer-events: auto;\n}\n.dsm-float[data-mode=preview]::before {\n  content: '';\n  position: absolute;\n  left: var(--dsm-bridge-left);\n  right: var(--dsm-bridge-right);\n  height: var(--dsm-gap);\n  bottom: 100%;\n}\n.dsm-float[data-side=above]::before { bottom: auto; top: 100%; }\n.dsm-popover {\n  max-height: var(--dsm-height);\n  overflow: auto;\n  overscroll-behavior: contain;\n  container: dsm-details / inline-size;\n  background: var(--dsw-alias-bg-overlay);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 15px;\n  box-shadow: 0 6px 28px color-mix(in srgb, var(--dsm-ink) 10%, transparent), 0 1px 4px var(--dsm-line);\n  padding: 0 16px;\n  user-select: text;\n}\n.dsm-popover-head, .dsm-popover-footer, .dsm-usage-line, .dsm-caption {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.dsm-popover-head { min-height: 46px; border-bottom: 1px solid var(--dsm-line); }\n.dsm-popover-head > svg { color: var(--dsm-accent); }\n.dsm-popover-head strong { font-size: 14px; font-weight: 600; }\n.dsm-popover .dsm-note, .dsm-popover-footer, .dsm-message, .dsm-alert {\n  font-size: 12px;\n  color: var(--dsm-muted);\n}\n.dsm-popover .dsm-alert { color: color-mix(in srgb, var(--dsm-tone) 75%, var(--dsm-ink)); }\n.dsm-popover-head .dsm-note { margin-inline-start: auto; }\n.dsm-close {\n  display: inline-grid;\n  place-items: center;\n  width: 30px;\n  height: 30px;\n  margin-inline-end: -6px;\n  padding: 0;\n  cursor: pointer;\n  border: none;\n  border-radius: 8px;\n  background: transparent;\n  color: var(--dsm-ink);\n}\n.dsm-charts { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 16px; border-bottom: 1px solid var(--dsm-line); }\n.dsm-usage { min-width: 0; padding-block: 10px; }\n.dsm-usage-line { row-gap: 2px; }\n.dsm-usage-line .dsm-note { margin-inline-start: auto; }\n.dsm-usage-line .dsm-number { font-size: 14px; min-width: 0; }\n.dsm-popover .dsm-caption { font-weight: 500; }\n.dsm-charts .dsm-usage-line .dsm-note { flex-basis: 100%; margin-inline-start: 0; }\n.dsm-charts .dsm-number { margin-inline-start: auto; }\n.dsm-plot {\n  display: grid;\n  place-items: center;\n  margin-top: 6px;\n  height: 34px;\n  color: var(--dsm-tone, var(--dsm-muted));\n  border-bottom: 1px solid var(--dsm-line);\n  background: linear-gradient(transparent 49%, var(--dsm-line) 49% 51%, transparent 51%);\n}\n.dsm-plot svg { display: block; width: 100%; height: 34px; min-width: 0; }\n.dsm-popover > .dsm-usage + .dsm-usage { padding-top: 2px; }\n.dsm-meter { height: 5px; background: var(--dsm-hover); margin: 6px 0 4px; border-radius: 4px; }\n.dsm-meter > span { display: block; height: 100%; border-radius: inherit; background: var(--dsm-tone, var(--dsm-muted)); }\n.dsm-popover .dsm-net { display: flex; border-top: 1px solid var(--dsm-line); padding-block: 10px; gap: 6px; }\n.dsm-popover .dsm-rate { gap: 4px; }\n.dsm-popover .dsm-rate-value { font-size: 14px; font-weight: 600; }\n.dsm-popover-footer { justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--dsm-line); }\n.dsm-message { padding-block: 20px; }\n@container dsm-details (width < 260px) {\n  .dsm-charts { grid-auto-flow: row; gap: 6px; }\n  .dsm-popover-head { padding-block: 6px; }\n  .dsm-popover-head .dsm-note { order: 3; flex-basis: 100%; }\n  .dsm-close { margin-inline-start: auto; }\n}\n.dsm-page {\n  container: dsm-settings / inline-size;\n  width: 100%;\n  min-width: 0;\n  font-size: 14px;\n}\n.dsm-controls h3 { margin: 22px 0 10px; font-size: 14px; font-weight: 600; color: var(--dsm-ink); }\n.dsm-controls h3:first-child { margin-top: 0; }\n.dsm-card {\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsm-line);\n  border-radius: 14px;\n  padding-inline: 16px;\n  min-width: 0;\n}\n.dsm-card > * + * { border-top: 1px solid var(--dsm-line); }\n.dsm-pref, .dsm-option, .dsm-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n.dsm-pref { padding-block: 15px; gap: 20px; }\n.dsm-pref > :first-child { min-width: 0; }\n.dsm-footer button, .dsm-pref select {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  background: transparent;\n  color: var(--dsm-ink);\n  font: inherit;\n  border: none;\n  border-radius: 8px;\n  min-height: 34px;\n  padding: 4px 8px;\n  cursor: pointer;\n}\n.dsm-choices {\n  box-sizing: border-box;\n  flex: none;\n  width: 232px;\n  font-size: 13px;\n  display: flex;\n  gap: 2px;\n  padding: 3px;\n  background: var(--dsm-hover);\n  border-radius: 10px;\n}\n.dsm-choices label { position: relative; flex: 1; cursor: pointer; }\n.dsm-choices span {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  min-height: 29px;\n  border-radius: 7px;\n  color: var(--dsm-muted);\n}\n.dsm-choices input:checked + span {\n  color: var(--dsm-ink);\n  font-weight: 600;\n  background: var(--dsw-alias-bg-layer-1);\n  box-shadow: inset 0 0 0 1px var(--dsm-line), 0 1px 3px var(--dsm-line);\n}\n.dsm-help, .dsm-footer { font-size: 13px; color: var(--dsm-muted); }\n.dsm-controls .dsm-help { line-height: 1.5; margin: 6px 0 0; }\n.dsm-pref .dsm-help { margin-top: 3px; }\n.dsm-option { min-height: 44px; cursor: pointer; }\n.dsm-option > span:first-of-type { white-space: nowrap; }\n.dsm-option input { width: 16px; height: 16px; flex: none; margin: 0; cursor: pointer; accent-color: var(--dsw-alias-brand-primary); }\n.dsm-option:has(:disabled), .dsm-option input:disabled { cursor: default; }\n.dsm-detail { min-width: 0; margin-inline-start: auto; font-size: 13px; gap: 4px 10px; flex-wrap: wrap; justify-content: flex-end; }\n.dsm-pref select { background: var(--dsw-alias-bg-layer-1); max-width: 100%; border: 1px solid var(--dsw-alias-border-l2); font-size: 13px; }\n.dsm-footer { margin-top: 16px; flex-wrap: wrap; }\n.dsm-footer button { font-weight: 500; border: 1px solid var(--dsw-alias-border-l2); padding-inline: 12px; }\n@container dsm-settings (width < 460px) {\n  .dsm-card { padding-inline: 12px; }\n  .dsm-pref { flex-direction: column; align-items: stretch; gap: 10px; }\n  .dsm-choices { width: 100%; }\n  .dsm-detail { font-size: 12px; }\n}\n@media (any-pointer: coarse) {\n  .dsm-choices span, .dsm-pref select, .dsm-footer button { min-height: 44px; }\n  .dsm-pref select { font-size: 16px; }\n  .dsm-close { width: 44px; height: 44px; margin-inline-end: -10px; }\n}\n@media (forced-colors: active) {\n  .dsm-choices input:checked + span { outline: 1px solid currentColor; text-decoration: underline; }\n}\n");
+    return monitorPlugin(require('react'), {"en":{"title":"System monitor","appearance":"Refresh and display","details":"Host performance","pinDetails":"Click to pin details","closeDetails":"Close details","pinHint":"Click the bar to pin","pinned":"Pinned","updated":"Updated {time}","cadence":"Refresh: {n} s","peak":"1 min peak: {n}%","collecting":"Collecting samples…","available":"{amount} available","free":"{amount} free","usedTotal":"Used / total: {amount}","cpu":"CPU","memory":"RAM","gpu":"GPU","disk":"Disk","network":"Network","battery":"Battery","charging":"Charging","discharging":"Discharging","full":"Full","notCharging":"Not charging","lowBattery":"Low battery","criticalBattery":"Very low battery","down":"Download","up":"Upload","high":"High usage","critical":"Very high usage","loading":"Reading host usage…","missing":"Unavailable","retry":"Cannot read host usage. Retrying…","denied":"Only the host owner can view usage","recovered":"Host readings restored","loadingShort":"Sampling…","missingShort":"No data","retryShort":"Retrying…","deniedShort":"No access","frequency":"Refresh interval","seconds":"{n} s","detail":"Display level","compact":"Compact","standard":"Standard","detailed":"Detailed","compactHint":"Smaller text and tighter spacing with rings, labels and percentages.","standardHint":"Usage rings, labels and percentages.","detailedHint":"Also show used and total memory and system disk space.","frequencyHint":"Updates pause in background tabs.","thresholdsHint":"Usage turns amber at the first value and red at the second. Battery warnings use the percentage depleted and pause while charging.","items":"Visible metrics","narrow":"Keep at least one metric. CPU and RAM take priority in narrow windows. Click the bar to see hidden metrics.","thresholds":"Color thresholds","early":"Early","normal":"Default","late":"Late","off":"Off","hostScope":"Changes save automatically on the host and sync to all devices using this profile.","loadingPrefs":"Reading host settings…","shared":"Using host defaults","saving":"Saving on the host…","saved":"Saved on the host","prefsUnavailable":"Cannot read host settings. Retrying…","notSaved":"Could not confirm the save. Previous settings restored. Please try again.","conflict":"Another device changed the settings. Latest values loaded. Please try again.","reset":"Reset defaults"},"zh":{"title":"整机性能栏","appearance":"刷新与显示","details":"主机性能","pinDetails":"点击固定性能详情","closeDetails":"关闭性能详情","pinHint":"点击性能栏固定","pinned":"已固定","updated":"{time} 更新","cadence":"每 {n} 秒刷新","peak":"近 1 分钟峰值 {n}%","collecting":"正在采集趋势…","available":"可用 {amount}","free":"剩余 {amount}","usedTotal":"已用 / 总量　{amount}","cpu":"CPU","memory":"内存","gpu":"GPU","disk":"系统盘","network":"网速","battery":"电池","charging":"充电中","discharging":"放电中","full":"已充满","notCharging":"未充电","lowBattery":"电量低","criticalBattery":"电量极低","down":"下载","up":"上传","high":"占用较高","critical":"占用很高","loading":"正在读取主机性能…","missing":"暂不可用","retry":"暂时无法获取读数，正在重试…","denied":"仅主机所有者可查看性能数据","recovered":"主机读数已恢复","loadingShort":"采样中…","missingShort":"暂无数据","retryShort":"正在重试…","deniedShort":"无访问权限","frequency":"刷新间隔","seconds":"{n} 秒","detail":"显示等级","compact":"精简","standard":"标准","detailed":"详细","compactHint":"缩小字号和间距，保留占用环、名称和百分比。","standardHint":"显示占用环、名称和百分比。","detailedHint":"同时显示内存和系统盘已用量 / 总容量。","frequencyHint":"页面切到后台时暂停刷新。","thresholdsHint":"占用达到第一个值时变橙，第二个值时变红。电池按已消耗电量判断，充电时不提醒。","items":"显示指标","narrow":"至少保留一项。空间不足时优先显示 CPU 和内存，点击性能栏可查看折叠的指标。","thresholds":"变色阈值","early":"灵敏","normal":"默认","late":"较高","off":"关闭变色","hostScope":"更改会自动保存到主机，使用同一配置档的所有设备都会同步。","loadingPrefs":"正在读取主机设置…","shared":"使用主机默认设置","saving":"正在保存到主机…","saved":"已保存到主机","prefsUnavailable":"暂时无法读取主机设置，正在重试…","notSaved":"未能确认保存，已恢复上次读取的设置。请重新选择。","conflict":"其他设备已修改设置，已同步最新值。请重新选择。","reset":"恢复默认"}}, "/* DSH 0.3 has no trailing slot in its View row. Mark the documented main\n   conversation boundary and our own title-row cursor as CSS anchors. The\n   transparent measuring box follows both sidebars without modifying the\n   header, moving the tabs or assuming a browser/window top offset. */\n[data-slot=\"main.conversation\"] [data-conversation-content]:not([data-conversation-content] [data-conversation-content]) {\n  anchor-name: --dsm-content;\n}\n.dsm-head {\n  anchor-name: --dsm-cursor;\n  display: inline-flex;\n  align-self: center;\n  align-items: center;\n  min-width: 1px;\n  min-height: 1px;\n  flex: none;\n}\n.dsm-space {\n  position: fixed;\n  inset: 0 100% 100% 0;\n  left: anchor(--dsm-content left, 0px);\n  right: anchor(--dsm-content right, 100%);\n  top: anchor(--dsm-cursor center, 100%);\n  bottom: anchor(--dsm-content top, 100%);\n  min-width: 0;\n  pointer-events: none;\n  z-index: 2;\n}\n.dsm-space .dsm-readings {\n  position: absolute;\n  bottom: 2px;\n  pointer-events: auto;\n}\n.dsm-readings, .dsm-page, .dsm-popover {\n  --dsm-ink: var(--dsw-alias-label-primary);\n  --dsm-muted: var(--dsw-alias-label-secondary);\n  --dsm-line: var(--dsw-alias-border-l1);\n  --dsm-hover: color-mix(in srgb, var(--dsm-ink) 6%, transparent);\n  --dsm-accent: color-mix(in srgb, var(--dsw-alias-state-success-primary) 68%, var(--dsm-ink));\n  box-sizing: border-box;\n  font-family: inherit;\n  font-size: 13px;\n  font-variant-numeric: tabular-nums;\n  line-height: 1.4;\n  color: var(--dsm-ink);\n  -webkit-app-region: no-drag;\n}\n.dsm-readings {\n  appearance: none;\n  border: none;\n  border-radius: 8px;\n  background: transparent;\n  display: inline-flex;\n  gap: 14px;\n  align-items: center;\n  width: max-content;\n  height: 30px;\n  padding: 0 6px;\n  font-weight: 500;\n  white-space: nowrap;\n  cursor: pointer;\n}\n.dsm-readings:hover, .dsm-readings:active, .dsm-readings[aria-expanded=true], .dsm-close:hover,\n.dsm-controls button:hover, .dsm-option:not(:has(:disabled)):hover, .dsm-choices label:hover span {\n  background: var(--dsm-hover);\n}\n.dsm-readings:focus-visible, .dsm-close:focus-visible, .dsm-popover:focus-visible,\n.dsm-page :focus-visible, .dsm-choices input:focus-visible + span {\n  outline: 2px solid var(--dsw-alias-brand-primary);\n  outline-offset: 1px;\n}\n.dsm-item, .dsm-rate, .dsm-net, .dsm-detail {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n}\n.dsm-net { flex-direction: column; align-items: stretch; gap: 0; }\n.dsm-rate { gap: 2px; min-width: 81px; white-space: nowrap; }\n.dsm-rate-value { margin-inline-start: auto; }\n.dsm-readings .dsm-net { line-height: 14px; }\n.dsm-rate svg, .dsm-label, .dsm-notice, .dsm-amount { color: var(--dsm-muted); }\n.dsm-rate svg { flex: none; }\n.dsm-number { min-width: 2.65em; font-weight: 600; text-align: right; }\n.dsm-amount { font-size: 12px; white-space: nowrap; font-weight: 400; }\n.dsm-track { stroke: var(--dsm-ink); stroke-opacity: .32; }\n.dsm-item[data-tone] > svg { flex: none; color: var(--dsm-tone, var(--dsm-muted)); }\n:is(.dsm-item, .dsm-usage)[data-tone=normal] { --dsm-tone: var(--dsm-accent); }\n:is(.dsm-item, .dsm-detail, .dsm-usage)[data-tone=high] {\n  --dsm-tone: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 70%, var(--dsm-ink));\n}\n:is(.dsm-item, .dsm-detail, .dsm-usage)[data-tone=critical] {\n  --dsm-tone: color-mix(in srgb, var(--dsw-alias-state-error-primary) 70%, var(--dsm-ink));\n}\n:is(.dsm-item, .dsm-detail, .dsm-usage):is([data-tone=high], [data-tone=critical]) .dsm-number {\n  color: color-mix(in srgb, var(--dsm-tone) 75%, var(--dsm-ink));\n}\n.dsm-readings:is([data-level=compact], [data-level=mini]) { gap: 8px; padding: 0 3px; font-size: 12px; }\n.dsm-readings[data-level=compact] .dsm-item { gap: 3px; }\n/* Folded narrow rows keep the ring: label above, ring beside the number. */\n.dsm-readings[data-level=mini] .dsm-item {\n  display: grid;\n  grid-template-areas: \"label label\" \"ring number\";\n  justify-items: center;\n  gap: 0 3px;\n  line-height: 14px;\n}\n.dsm-readings[data-level=mini] .dsm-label { grid-area: label; font-size: 11px; }\n.dsm-readings[data-level=mini] .dsm-item > svg { grid-area: ring; }\n.dsm-readings[data-level=mini] .dsm-number { grid-area: number; text-align: center; }\n.dsm-sr, .dsm-choices input {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  padding: 0;\n  border: 0;\n  overflow: hidden;\n  clip-path: inset(50%);\n  white-space: nowrap;\n}\n.dsm-sr { position: fixed; top: 0; left: 0; pointer-events: none; }\n/* Both hover and click use this one non-modal, viewport-bounded surface. */\n.dsm-float {\n  position: fixed;\n  z-index: 100;\n  pointer-events: auto;\n}\n.dsm-float[data-mode=preview]::before {\n  content: '';\n  position: absolute;\n  left: var(--dsm-bridge-left);\n  right: var(--dsm-bridge-right);\n  height: var(--dsm-gap);\n  bottom: 100%;\n}\n.dsm-float[data-side=above]::before { bottom: auto; top: 100%; }\n.dsm-popover {\n  max-height: var(--dsm-height);\n  overflow: auto;\n  overscroll-behavior: contain;\n  container: dsm-details / inline-size;\n  background: var(--dsw-alias-bg-overlay);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 15px;\n  box-shadow: 0 6px 28px color-mix(in srgb, var(--dsm-ink) 10%, transparent), 0 1px 4px var(--dsm-line);\n  padding: 0 16px;\n  user-select: text;\n}\n.dsm-popover-head, .dsm-popover-footer, .dsm-usage-line, .dsm-caption {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.dsm-popover-head { min-height: 46px; border-bottom: 1px solid var(--dsm-line); }\n.dsm-popover-head > svg { color: var(--dsm-accent); }\n.dsm-popover-head strong { font-size: 14px; font-weight: 600; }\n.dsm-popover .dsm-note, .dsm-popover-footer, .dsm-message, .dsm-alert {\n  font-size: 12px;\n  color: var(--dsm-muted);\n}\n.dsm-popover .dsm-alert { color: color-mix(in srgb, var(--dsm-tone) 75%, var(--dsm-ink)); }\n.dsm-popover-head .dsm-note { margin-inline-start: auto; }\n.dsm-close {\n  display: inline-grid;\n  place-items: center;\n  width: 30px;\n  height: 30px;\n  margin-inline-end: -6px;\n  padding: 0;\n  cursor: pointer;\n  border: none;\n  border-radius: 8px;\n  background: transparent;\n  color: var(--dsm-ink);\n}\n.dsm-charts { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 16px; border-bottom: 1px solid var(--dsm-line); }\n.dsm-usage { min-width: 0; padding-block: 10px; }\n.dsm-usage-line { row-gap: 2px; }\n.dsm-usage-line .dsm-note { margin-inline-start: auto; }\n.dsm-usage-line .dsm-number { font-size: 14px; min-width: 0; }\n.dsm-popover .dsm-caption { font-weight: 500; }\n.dsm-charts .dsm-usage-line .dsm-note { flex-basis: 100%; margin-inline-start: 0; }\n.dsm-charts .dsm-number { margin-inline-start: auto; }\n.dsm-plot {\n  display: grid;\n  place-items: center;\n  margin-top: 6px;\n  height: 34px;\n  color: var(--dsm-tone, var(--dsm-muted));\n  border-bottom: 1px solid var(--dsm-line);\n  background: linear-gradient(transparent 49%, var(--dsm-line) 49% 51%, transparent 51%);\n}\n.dsm-plot svg { display: block; width: 100%; height: 34px; min-width: 0; }\n.dsm-popover > .dsm-usage + .dsm-usage { padding-top: 2px; }\n.dsm-meter { height: 5px; background: var(--dsm-hover); margin: 6px 0 4px; border-radius: 4px; }\n.dsm-meter > span { display: block; height: 100%; border-radius: inherit; background: var(--dsm-tone, var(--dsm-muted)); }\n.dsm-popover .dsm-net { display: flex; border-top: 1px solid var(--dsm-line); padding-block: 10px; gap: 6px; }\n.dsm-popover .dsm-rate { gap: 4px; }\n.dsm-popover .dsm-rate-value { font-size: 14px; font-weight: 600; }\n.dsm-popover-footer { justify-content: space-between; padding: 10px 0; border-top: 1px solid var(--dsm-line); }\n.dsm-message { padding-block: 20px; }\n@container dsm-details (width < 260px) {\n  .dsm-charts { grid-auto-flow: row; gap: 6px; }\n  .dsm-popover-head { padding-block: 6px; }\n  .dsm-popover-head .dsm-note { order: 3; flex-basis: 100%; }\n  .dsm-close { margin-inline-start: auto; }\n}\n.dsm-page {\n  container: dsm-settings / inline-size;\n  width: 100%;\n  min-width: 0;\n  font-size: 14px;\n}\n.dsm-controls { border: 0; min-width: 0; margin: 0; padding: 0; }\n.dsm-controls h3 { margin: 22px 0 10px; font-size: 14px; font-weight: 600; color: var(--dsm-ink); }\n.dsm-controls h3:first-child { margin-top: 0; }\n.dsm-card {\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsm-line);\n  border-radius: 14px;\n  padding-inline: 16px;\n  min-width: 0;\n}\n.dsm-card > * + * { border-top: 1px solid var(--dsm-line); }\n.dsm-pref, .dsm-option, .dsm-footer {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n.dsm-pref { padding-block: 15px; gap: 20px; }\n.dsm-pref > :first-child { min-width: 0; }\n.dsm-footer button, .dsm-pref select {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  background: transparent;\n  color: var(--dsm-ink);\n  font: inherit;\n  border: none;\n  border-radius: 8px;\n  min-height: 34px;\n  padding: 4px 8px;\n  cursor: pointer;\n}\n.dsm-choices {\n  box-sizing: border-box;\n  flex: none;\n  width: 232px;\n  font-size: 13px;\n  display: flex;\n  gap: 2px;\n  padding: 3px;\n  background: var(--dsm-hover);\n  border-radius: 10px;\n}\n.dsm-choices label { position: relative; flex: 1; cursor: pointer; }\n.dsm-choices span {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  min-height: 29px;\n  border-radius: 7px;\n  color: var(--dsm-muted);\n}\n.dsm-choices input:checked + span {\n  color: var(--dsm-ink);\n  font-weight: 600;\n  background: var(--dsw-alias-bg-layer-1);\n  box-shadow: inset 0 0 0 1px var(--dsm-line), 0 1px 3px var(--dsm-line);\n}\n.dsm-help, .dsm-footer { font-size: 13px; color: var(--dsm-muted); }\n.dsm-controls .dsm-help { line-height: 1.5; margin: 6px 0 0; }\n.dsm-controls .dsm-scope { margin: 0 0 12px; }\n.dsm-controls:disabled :is(input, select, button, label), .dsm-footer button:disabled { cursor: default; }\n.dsm-pref .dsm-help { margin-top: 3px; }\n.dsm-option { min-height: 44px; cursor: pointer; }\n.dsm-option > span:first-of-type { white-space: nowrap; }\n.dsm-option input { width: 16px; height: 16px; flex: none; margin: 0; cursor: pointer; accent-color: var(--dsw-alias-brand-primary); }\n.dsm-option:has(:disabled), .dsm-option input:disabled { cursor: default; }\n.dsm-detail { min-width: 0; margin-inline-start: auto; font-size: 13px; gap: 4px 10px; flex-wrap: wrap; justify-content: flex-end; }\n.dsm-pref select { background: var(--dsw-alias-bg-layer-1); max-width: 100%; border: 1px solid var(--dsw-alias-border-l2); font-size: 13px; }\n.dsm-footer { margin-top: 16px; flex-wrap: wrap; }\n.dsm-footer button { font-weight: 500; border: 1px solid var(--dsw-alias-border-l2); padding-inline: 12px; }\n@container dsm-settings (width < 460px) {\n  .dsm-card { padding-inline: 12px; }\n  .dsm-pref { flex-direction: column; align-items: stretch; gap: 10px; }\n  .dsm-choices { width: 100%; }\n  .dsm-detail { font-size: 12px; }\n}\n@media (any-pointer: coarse) {\n  .dsm-choices span, .dsm-pref select, .dsm-footer button { min-height: 44px; }\n  .dsm-pref select { font-size: 16px; }\n  .dsm-close { width: 44px; height: 44px; margin-inline-end: -10px; }\n}\n@media (forced-colors: active) {\n  .dsm-choices input:checked + span { outline: 1px solid currentColor; text-decoration: underline; }\n}\n");
   },
 });

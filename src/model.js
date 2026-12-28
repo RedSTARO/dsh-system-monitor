@@ -1,44 +1,72 @@
-// These are per-browser presentation choices, not Host configuration. A phone
-// and a wide monitor looking at the same DSH instance can use different layouts.
-export const storageKey = 'dsh.systemMonitor.display.v1';
-export const intervals = [1, 2, 3, 5];
-export const levels = ['compact', 'standard', 'detailed'];
-export const metrics = ['cpu', 'memory', 'gpu', 'disk', 'network', 'battery'];
-export const thresholds = { early: [70, 90], normal: [80, 95], late: [90, 98], off: null };
-export const defaults = { seconds: 2, level: 'standard', visible: metrics, colors: 'normal' };
+import { defaults, intervals, levels, preferences, thresholds, validDisplay, validSnapshot } from './display.js';
 
-export function preferences(input) {
-  const visible = metrics.filter(key => Array.isArray(input?.visible) && input.visible.includes(key));
-  return {
-    seconds: intervals.includes(input?.seconds) ? input.seconds : defaults.seconds,
-    level: levels.includes(input?.level) ? input.level : defaults.level,
-    visible: visible.length ? visible : defaults.visible,
-    colors: typeof input?.colors === 'string' && Object.hasOwn(thresholds, input.colors) ? input.colors : defaults.colors,
-  };
-}
-
-export function createPreferences(storage) {
+// Display preferences are shared by all owner pages of this host profile. A
+// pending edit previews immediately; only a host acknowledgement confirms it.
+export function createPreferences(save, readLegacy = () => null) {
   const listeners = new Set();
-  function load() {
-    try { return { prefs: preferences(JSON.parse(storage().getItem(storageKey))), writable: true }; }
-    catch { return { prefs: defaults, writable: false }; }
-  }
-  let state = load();
-  function publish(next) {
-    state = next;
+  const lifetime = new AbortController();
+  let state = { prefs: defaults, status: 'loadingPrefs', ready: false };
+  let confirmed, queued, saving = false;
+  function publish(prefs, status, ready = true) {
+    state = { prefs, status, ready };
     for (const notify of listeners) notify();
+  }
+  async function flush() {
+    saving = true;
+    try {
+      while (queued && !lifetime.signal.aborted) {
+        const patch = queued;
+        queued = undefined;
+        const revision = confirmed.revision;
+        const result = await save({ revision, patch }, lifetime.signal);
+        if (lifetime.signal.aborted) return;
+        if (!validSnapshot(result.display) || ![200, 409].includes(result.status) ||
+            (result.status === 200 && result.display.revision !== revision + 1)) throw Error('Save failed');
+        if (result.display.revision >= confirmed.revision) confirmed = result.display;
+        if (result.status === 409 || confirmed.revision > result.display.revision) {
+          queued = undefined;
+          publish(confirmed.prefs, 'conflict');
+          return;
+        }
+      }
+      if (!lifetime.signal.aborted) publish(confirmed.prefs, 'saved');
+    } catch {
+      queued = undefined;
+      if (!lifetime.signal.aborted) publish(confirmed.prefs, 'notSaved');
+    } finally { saving = false; }
+  }
+  function update(patch) {
+    if (!state.ready || lifetime.signal.aborted || !validDisplay(patch, true)) return;
+    queued = { ...queued, ...patch };
+    publish(preferences({ ...state.prefs, ...patch }), 'saving');
+    if (!saving) return flush();
+  }
+  function receive(display) {
+    if (lifetime.signal.aborted) return;
+    if (!validSnapshot(display)) {
+      if (!saving && state.ready) publish(state.prefs, 'prefsUnavailable', false);
+      else if (!confirmed && state.status === 'loadingPrefs') publish(defaults, 'prefsUnavailable', false);
+      return;
+    }
+    if (confirmed && (display.revision < confirmed.revision ||
+        (display.revision === confirmed.revision && state.ready))) return;
+    const first = !confirmed;
+    confirmed = display;
+    if (saving) return;
+    publish(display.prefs, display.revision ? 'saved' : 'shared');
+    if (first && display.revision === 0) {
+      // v1.4 and earlier: read the one old key only on an uninitialized host.
+      // Never persist new edits to the browser, even when the host is offline.
+      let old;
+      try { old = JSON.parse(readLegacy()); } catch { return; }
+      if (validDisplay(old, true)) return update(preferences(old));
+    }
   }
   return {
     snapshot: () => state,
     subscribe(notify) { listeners.add(notify); return () => listeners.delete(notify); },
-    reload() { publish(load()); },
-    update(patch) {
-      const prefs = preferences({ ...state.prefs, ...patch });
-      let writable = true;
-      try { storage().setItem(storageKey, JSON.stringify(prefs)); }
-      catch { writable = false; }
-      publish({ prefs, writable });
-    },
+    receive, update,
+    dispose() { lifetime.abort(); listeners.clear(); queued = undefined; },
   };
 }
 
@@ -220,9 +248,9 @@ export function detailPosition(rect, viewport, pointerX) {
     ...(flip ? { bottom: viewport.height - rect.top + gap } : { top: rect.bottom + gap }) };
 }
 
-// A single cancellable loop serves all readers. A refreshed interval replaces
-// the pending wait, whereas changing a display option does not touch the wire.
-export function createFeed(read, visibility, initialSeconds) {
+// One cancellable poll for readings and settings. Discard superseded reads
+// before either the trend history or the shared preferences see their result.
+export function createFeed(read, visibility, initialSeconds, receiveDisplay) {
   const listeners = new Set();
   let state = { message: 'loading' };
   let seconds = initialSeconds;
@@ -246,6 +274,7 @@ export function createFeed(read, visibility, initialSeconds) {
       const data = await read(controller.signal);
       if (request !== controller) return;
       if (typeof data?.warming !== 'boolean') throw new Error('Invalid sample');
+      receiveDisplay?.(data.display);
       hasGpu ||= data.gpu != null;
       hasNetwork ||= data.hasNetwork;
       const updated = Date.now();
@@ -254,6 +283,7 @@ export function createFeed(read, visibility, initialSeconds) {
     } catch (error) {
       if (request !== controller) return;
       const denied = error?.status === 401 || error?.status === 403;
+      receiveDisplay?.(null);
       publish({ message: denied ? 'denied' : 'retry', failed: true, hasGpu, hasNetwork });
     } finally {
       if (request === controller) {

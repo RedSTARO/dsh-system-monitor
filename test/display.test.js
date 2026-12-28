@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { preferences, defaults, metrics } from '../src/display.js';
 import {
-  createPreferences, preferences, storageKey, defaults, metrics, tone, capacityText,
+  createPreferences, tone, capacityText,
   speed, networkRates, available, reading, placement, layout, createFeed,
 } from '../src/model.js';
 import en from '../locale/en.json' with { type: 'json' };
@@ -9,61 +10,68 @@ import zh from '../locale/zh.json' with { type: 'json' };
 
 const views = ['chat', 'trajectory'];
 
-test('DSH Settings reuses existing v1.1 display choices and updates the header without resetting them', () => {
+test('an empty host imports the first valid legacy preferences, once', async () => {
   const prior = { level: 'compact', seconds: 3, visible: ['cpu', 'memory'], colors: 'late' };
-  const values = new Map([['dsh.systemMonitor.display.v1', JSON.stringify(prior)]]);
-  const prefs = createPreferences(() => ({ getItem: k => values.get(k), setItem: (k, v) => values.set(k, v) }));
+  const writes = [];
+  const prefs = createPreferences(async input => {
+    writes.push(input);
+    return { status: 200, display: { revision: input.revision + 1, prefs: { ...prior, ...input.patch } } };
+  }, () => JSON.stringify(prior));
+  assert.equal(prefs.snapshot().ready, false);
+  await prefs.receive({ revision: 0, prefs: defaults });
   assert.deepEqual(prefs.snapshot().prefs, prior);
+  assert.deepEqual(writes, [{ revision: 0, patch: prior }]);
   let header;
   const off = prefs.subscribe(() => { header = prefs.snapshot().prefs; });
-  prefs.update({ seconds: 1 });
+  await prefs.update({ seconds: 1 });
+  prefs.receive({ revision: 0, prefs: defaults });
   assert.deepEqual(header, { ...prior, seconds: 1 });
-  assert.equal(values.size, 1);
-  assert.deepEqual(JSON.parse(values.get('dsh.systemMonitor.display.v1')), header);
+  assert.deepEqual(writes[1], { revision: 1, patch: { seconds: 1 } });
+  assert.equal(writes.length, 2);
   off();
 });
 
-test('settings survive reopening and other tabs, with no sample data written', () => {
-  const saved = new Map();
-  const storage = () => ({ getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value) });
-  const a = createPreferences(storage), b = createPreferences(storage);
+test('saved host preferences win over another browser and out-of-order replies', () => {
+  let legacyReads = 0;
+  const b = createPreferences(assert.fail, () => { legacyReads++; });
   const expected = { level: 'detailed', seconds: 5, visible: ['memory', 'disk'], colors: 'early' };
-  assert.deepEqual(a.snapshot().prefs, defaults);
   let changes = 0;
   const stop = b.subscribe(() => ++changes);
-  a.update({ ...expected, reading: 123 });
-  assert.deepEqual(JSON.parse(saved.get(storageKey)), expected);
-  b.reload();
+  b.receive({ revision: 5, prefs: expected });
+  b.receive({ revision: 5, prefs: expected });
+  b.receive({ revision: 4, prefs: defaults });
+  assert.equal(legacyReads, 0);
   assert.equal(changes, 1);
   assert.deepEqual(b.snapshot().prefs, expected);
-  assert.deepEqual(createPreferences(storage).snapshot().prefs, expected);
   stop();
-  b.update(defaults);
+  b.receive({ revision: 6, prefs: defaults });
   assert.equal(changes, 1);
-  assert.deepEqual(createPreferences(storage).snapshot().prefs, defaults);
+  assert.deepEqual(b.snapshot().prefs, defaults);
 });
 
-test('invalid choices fall back safely; storage denial keeps in-memory edits and reports failure', () => {
+test('blocked browser storage is harmless; a failed write rolls back and reports failure', async () => {
   assert.deepEqual(preferences({ level: 'broken', seconds: -50, visible: [], colors: 'constructor' }), defaults);
   assert.deepEqual(preferences({ visible: ['disk', 'fake', 'cpu', 'cpu'] }).visible, ['cpu', 'disk']);
-  const blocked = createPreferences(() => { throw Error('storage unavailable'); });
-  blocked.update({ level: 'compact', seconds: 1 });
-  assert.equal(blocked.snapshot().writable, false);
+  const blocked = createPreferences(async () => { throw Error('offline'); }, () => { throw Error('no storage'); });
+  blocked.receive({ revision: 0, prefs: defaults });
+  const pending = blocked.update({ level: 'compact', seconds: 1 });
+  assert.equal(blocked.snapshot().status, 'saving');
   assert.equal(blocked.snapshot().prefs.seconds, 1);
-  assert.equal(blocked.snapshot().prefs.level, 'compact');
+  await pending;
+  assert.equal(blocked.snapshot().status, 'notSaved');
+  assert.deepEqual(blocked.snapshot().prefs, defaults);
+  blocked.receive(null);
+  assert.equal(blocked.snapshot().ready, false);
+  blocked.receive({ revision: 0, prefs: defaults });
+  assert.equal(blocked.snapshot().ready, true);
 });
 
 test('battery is selectable independently, without overriding existing visible metrics', () => {
   const old = ['cpu', 'memory', 'gpu', 'disk', 'network'];
-  let saved = JSON.stringify({ visible: old });
-  const storage = () => ({ getItem: () => saved, setItem: (_, value) => { saved = value; } });
-  const prefs = createPreferences(storage);
-  assert.deepEqual(prefs.snapshot().prefs.visible, old);
+  assert.deepEqual(preferences({ visible: old }).visible, old);
   assert.deepEqual(defaults.visible, [...old, 'battery']);
-  prefs.update({ visible: ['battery'] });
-  assert.deepEqual(createPreferences(storage).snapshot().prefs.visible, ['battery']);
-  prefs.update({ visible: ['battery', 'network'] });
-  assert.deepEqual(createPreferences(storage).snapshot().prefs.visible, ['network', 'battery']);
+  assert.deepEqual(preferences({ visible: ['battery'] }).visible, ['battery']);
+  assert.deepEqual(preferences({ visible: ['battery', 'network'] }).visible, ['network', 'battery']);
   assert.equal(available('battery', { data: {} }), false);
   assert.equal(available('battery', { data: { battery: null } }), false);
   assert.equal(available('battery', { data: { battery: { percent: 0 } } }), true);
