@@ -1,5 +1,6 @@
 import { readdir, readFile, statfs } from 'node:fs/promises';
 import { cpus, freemem, totalmem } from 'node:os';
+import { createWindowsReader } from './windows.js';
 
 const linux = process.platform === 'linux' || process.platform === 'android';
 const root = process.platform === 'win32' ? `${process.env.SystemDrive || 'C:'}\\` : '/';
@@ -18,7 +19,8 @@ function osTimes() {
   let idle = 0, total = 0;
   for (const { times: t } of cores) {
     idle += t.idle;
-    total += t.idle + t.user + t.nice + t.sys + t.irq;
+    // Windows reports interrupt time as part of kernel (sys) time already.
+    total += t.idle + t.user + t.nice + t.sys + (process.platform === 'win32' ? 0 : t.irq);
   }
   return { total, idle };
 }
@@ -104,14 +106,15 @@ export async function readBattery(directory = '/sys/class/power_supply') {
   return null;
 }
 
-export async function readHost() {
-  const [stat, mem, dev, gpu, disk, battery] = await Promise.all([
+export async function readHost(windows) {
+  const [stat, mem, dev, gpu, disk, battery, extra] = await Promise.all([
     linux ? text('/proc/stat') : null,
     linux ? text('/proc/meminfo') : null,
     linux ? text('/proc/net/dev') : null,
     linux ? readGpu() : null,
     statfs(root).then(s => capacity(s.blocks * s.bsize, s.bfree * s.bsize)).catch(() => null),
     linux ? readBattery() : null,
+    windows?.read(),
   ]);
   let cpu = cpuTimes(stat);
   let memory = memoryInfo(mem);
@@ -122,32 +125,38 @@ export async function readHost() {
   if (!memory) {
     try { memory = capacity(totalmem(), freemem()); } catch { /* Memory data unavailable. */ }
   }
-  return { cpu, memory, disk, gpu, battery, net: networkCounters(dev) };
+  return { cpu, memory, disk, gpu, battery, net: networkCounters(dev), ...extra };
 }
 
 // Share one baseline across tabs. Use actual elapsed time, never the requested
 // refresh interval. A long pause (background tab, sleep) needs a fresh baseline.
-export function createSampler(read = readHost, now = () => performance.now()) {
+export function createSampler(read, now = () => performance.now()) {
+  const windows = !read && process.platform === 'win32' ? createWindowsReader() : null;
+  read ??= () => readHost(windows);
   let last, cached, pending;
   async function measure() {
     const data = await read();
     const time = now();
     const elapsed = last ? time - last.time : Infinity;
     const previous = elapsed > 0 && elapsed < 10_000 ? last : null;
+    const netTime = data.netTime ?? time;
+    const netElapsed = previous ? netTime - previous.netTime : Infinity;
     cached = {
       cpu: cpuPercent(previous?.cpu, data.cpu), memory: data.memory, disk: data.disk, gpu: data.gpu,
       battery: data.battery ?? null,
-      network: networkRate(previous?.net, data.net, elapsed / 1000),
+      network: netElapsed < 10_000 ? networkRate(previous?.net, data.net, netElapsed / 1000) : null,
       hasNetwork: data.net !== null,
       warming: !previous && Boolean(data.cpu || data.net),
     };
-    last = { time, cpu: data.cpu, net: data.net };
+    last = { time, cpu: data.cpu, net: data.net, netTime };
     return cached;
   }
-  return function sample() {
+  function sample() {
     if (pending) return pending;
     if (last && now() - last.time < (cached.warming ? 300 : 1000)) return Promise.resolve(cached);
     pending = measure().finally(() => { pending = undefined; });
     return pending;
-  };
+  }
+  sample.dispose = () => windows?.dispose();
+  return sample;
 }

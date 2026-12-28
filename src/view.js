@@ -1,4 +1,5 @@
-import { storageKey, intervals, levels, metrics, thresholds, defaults, createPreferences, createFeed,
+import { intervals, levels, metrics, thresholds, defaults } from './display.js';
+import { createPreferences, createFeed,
   available, batteryIssue, reading, remainingText, networkRates, placement, layout, createDisclosure, detailPosition, usageTrend } from './model.js';
 
 const ns = 'local-system-monitor';
@@ -10,6 +11,16 @@ async function readSample(signal) {
   });
   if (!response.ok) throw Object.assign(new Error('Sample unavailable'), { status: response.status });
   return response.json();
+}
+
+async function saveDisplay(change, signal) {
+  const response = await fetch('/api/local-system-monitor/preferences', {
+    method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
+    headers: { 'Content-Type': 'application/json', 'X-DSH-Monitor': '1' }, body: JSON.stringify(change),
+  });
+  if (!response.ok && response.status !== 409) throw Error('Save failed');
+  return { status: response.status, display: await response.json() };
 }
 
 export function monitorPlugin(React, dictionaries, css) {
@@ -214,13 +225,14 @@ export function monitorPlugin(React, dictionaries, css) {
   }
 
   function Controls({ t, state, settings, update }) {
-    const { prefs, writable } = settings;
+    const { prefs, status, ready } = settings;
     const { level, seconds, visible, colors } = prefs;
     const issue = batteryIssue(state.data);
     const showReloadHint = issue === 'batteryReload' && visible.includes('battery');
     const ids = React.useId();
-    return h('div', { className: 'dsm-controls' },
+    return h('fieldset', { className: 'dsm-controls', disabled: !ready, 'aria-label': t('title') },
       h('h3', null, t('appearance')),
+      h('p', { className: 'dsm-help dsm-scope' }, t('hostScope')),
       h('div', { className: 'dsm-card' },
         choices(t, ids, 'frequency', intervals, seconds, seconds => update({ seconds }), 'frequencyHint'),
         choices(t, ids, 'detail', levels, level, level => update({ level }), `${level}Hint`),
@@ -252,22 +264,18 @@ export function monitorPlugin(React, dictionaries, css) {
       h('p', { className: 'dsm-help', id: `${ids}-help` }, t('narrow')),
       state.message && h('p', { className: 'dsm-help', role: 'status' }, t(state.message)),
       h('div', { className: 'dsm-footer' },
-        h('span', { role: 'status' }, t(writable ? 'local' : 'notSaved')),
-        h('button', { type: 'button', onClick: () => update(defaults) }, t('reset'))));
+        h('span', { role: 'status', 'aria-live': 'polite' }, t(status)),
+        h('button', { type: 'button', disabled: status === 'saving', onClick: () => update(defaults) }, t('reset'))));
   }
 
   return {
     inject: ['slots', 'locale'],
     apply(ctx) {
       ctx.effect(() => ctx.locale.register(ns, dictionaries));
-      const prefs = createPreferences(() => window.localStorage);
-      const feed = createFeed(readSample, document, prefs.snapshot().prefs.seconds);
+      const prefs = createPreferences(saveDisplay, () => window.localStorage.getItem('dsh.systemMonitor.display.v1'));
+      ctx.effect(() => prefs.dispose);
+      const feed = createFeed(readSample, document, defaults.seconds, prefs.receive);
       ctx.effect(() => prefs.subscribe(() => feed.setSeconds(prefs.snapshot().prefs.seconds)));
-      ctx.effect(() => {
-        const changed = event => { if (event.key === storageKey || event.key === null) prefs.reload(); };
-        window.addEventListener('storage', changed);
-        return () => window.removeEventListener('storage', changed);
-      });
 
       const views = {
         subscribe: notify => ctx.slots.subscribe('conversation.view', notify),

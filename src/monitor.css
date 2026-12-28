@@ -210,6 +210,7 @@
   min-width: 0;
   font-size: 14px;
 }
+.dsm-controls { border: 0; min-width: 0; margin: 0; padding: 0; }
 .dsm-controls h3 { margin: 22px 0 10px; font-size: 14px; font-weight: 600; color: var(--dsm-ink); }
 .dsm-controls h3:first-child { margin-top: 0; }
 .dsm-card {
@@ -269,6 +270,8 @@
 }
 .dsm-help, .dsm-footer { font-size: 13px; color: var(--dsm-muted); }
 .dsm-controls .dsm-help { line-height: 1.5; margin: 6px 0 0; }
+.dsm-controls .dsm-scope { margin: 0 0 12px; }
+.dsm-controls:disabled :is(input, select, button, label), .dsm-footer button:disabled { cursor: default; }
 .dsm-pref .dsm-help { margin-top: 3px; }
 .dsm-option { min-height: 44px; cursor: pointer; }
 .dsm-option > span:first-of-type { white-space: nowrap; }

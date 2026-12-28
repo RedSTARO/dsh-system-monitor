@@ -1,22 +1,31 @@
 import { createSampler } from './metrics.js';
+import { createDisplayStore, displayDomain, reply, saveRequest } from './settings.js';
 
-export const inject = ['connection'];
+export const inject = ['connection', 'storageDomain', 'profileContext'];
 
-export function apply(ctx) {
-  // DSH checks source, authentication and owner access on exact Fetch routes.
-  // No timer runs on the host: only an open, visible bar requests a reading.
-  ctx.effect(() => {
-    const sample = createSampler();
-    const headers = { 'Cache-Control': 'private, no-store' };
-    let active = true;
-    const unregister = ctx.connection.fetch.register({
-      path: '/api/local-system-monitor', methods: ['GET'], requestBody: 'buffered',
-      async fetch() {
-        // Do not start a read or deliver a late sample from a retired instance.
-        const data = active ? await sample() : null;
-        return active ? Response.json(data, { headers }) : new Response(null, { status: 503, headers });
-      },
-    });
-    return () => { active = false; return unregister(); };
+export async function apply(ctx) {
+  const sample = createSampler();
+  let active = true, store;
+  // Own the sampler and storage handle even if unloading starts during open.
+  ctx.effect(() => () => {
+    active = false;
+    sample.dispose();
+    return store?.close();
   });
+  store = createDisplayStore(await ctx.storageDomain.open(displayDomain(ctx.profileContext.name)));
+  if (!active) return store.close();
+
+  // DSH checks source, authentication and owner access on exact Fetch routes.
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: '/api/local-system-monitor', methods: ['GET'], requestBody: 'buffered',
+    async fetch() {
+      // Never cache settings with a sample or publish a retired instance's data.
+      const data = active ? await sample() : null;
+      return active ? reply({ ...data, display: store.snapshot() }) : reply(null, 503);
+    },
+  }));
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: '/api/local-system-monitor/preferences', methods: ['POST'], requestBody: 'streaming',
+    async fetch(request) { return active ? saveRequest(request, store) : reply(null, 503); },
+  }));
 }

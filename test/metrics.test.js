@@ -130,30 +130,56 @@ test('failed reads are not cached as a permanent rejection', async () => {
     network: null, battery: null, gpu: null, hasNetwork: false, warming: false });
 });
 
-test('the read-only route returns only aggregate data and forbids browser caching', async () => {
-  assert.deepEqual(inject, ['connection']);
-  let route, unload;
-  apply({
-    effect(start) { unload = start(); },
-    connection: { fetch: { register(r) { route = r; return async () => { route = undefined; }; } } },
+test('the read-only route returns aggregate data and display settings without caching either', async t => {
+  assert.deepEqual(inject, ['connection', 'storageDomain', 'profileContext']);
+  const routes = new Map(), effects = [];
+  let closed = false;
+  const unload = () => Promise.all(effects.splice(0).map(dispose => dispose()));
+  t.after(unload);
+  await apply({
+    effect(setup) { effects.push(setup()); },
+    profileContext: { name: 'test' },
+    storageDomain: { open: async spec => ({ global: { get: () => spec.global.initial }, close() { closed = true; } }) },
+    connection: { fetch: { register(r) { routes.set(r.path, r); return async () => routes.delete(r.path); } } },
   });
+  const route = routes.get('/api/local-system-monitor');
+  const save = routes.get('/api/local-system-monitor/preferences');
+  assert.deepEqual(save.methods, ['POST']);
   assert.equal(route.path, '/api/local-system-monitor');
   assert.deepEqual(route.methods, ['GET']);
   const response = await route.fetch();
   assert.equal(response.status, 200);
   assert.match(response.headers.get('Cache-Control'), /no-store/);
   const data = await response.json();
-  assert.deepEqual(Object.keys(data).sort(), ['battery', 'cpu', 'disk', 'gpu', 'hasNetwork', 'memory', 'network', 'warming']);
+  assert.deepEqual(Object.keys(data).sort(), ['battery', 'cpu', 'disk', 'display', 'gpu', 'hasNetwork', 'memory', 'network', 'warming']);
+  assert.equal(data.display.revision, 0);
+  assert.equal(data.display.prefs.seconds, 2);
   if (data.battery) assert.deepEqual(Object.keys(data.battery).sort(), ['percent', 'status']);
   assert.equal(data.cpu, null);
   assert.equal(data.network, null);
   for (const size of [data.disk, data.memory]) {
     if (size) assert.deepEqual(Object.keys(size).sort(), ['percent', 'total', 'used']);
   }
-  const retired = route;
-  const late = retired.fetch();
+  const late = route.fetch();
   await unload();
-  assert.equal(route, undefined);
+  assert.equal(routes.size, 0);
+  assert.equal(closed, true);
   assert.equal((await late).status, 503);
-  assert.equal((await retired.fetch()).status, 503);
+  assert.equal((await route.fetch()).status, 503);
+  assert.equal((await save.fetch()).status, 503);
+});
+
+test('unloading during storage initialization closes the late handle without publishing routes', async () => {
+  const opening = Promise.withResolvers();
+  let unload, closed = 0;
+  const mounting = apply({
+    effect(setup) { unload = setup(); },
+    profileContext: { name: 'test' },
+    storageDomain: { open: () => opening.promise },
+    connection: { fetch: { register: assert.fail } },
+  });
+  await unload();
+  opening.resolve({ async close() { closed++; } });
+  await mounting;
+  assert.equal(closed, 1);
 });
