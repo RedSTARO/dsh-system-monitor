@@ -4,8 +4,9 @@ export const inject = ['connection'];
 
 export function apply(ctx) {
   // DSH checks source, authentication and owner access on exact Fetch routes.
-  // No timer runs on the host: only an open, visible bar requests a reading.
+  // Only a visible bar or settings page requests a reading.
   const sample = createSampler();
+  ctx.effect(() => sample.dispose);
   ctx.connection.fetch.register({
     path: '/api/local-system-monitor', methods: ['GET'], requestBody: 'buffered',
     async fetch() {

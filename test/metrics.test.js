@@ -130,9 +130,9 @@ test('failed reads are not cached as a permanent rejection', async () => {
     network: null, battery: null, gpu: null, hasNetwork: false, warming: false });
 });
 
-test('the read-only route returns only aggregate data and forbids browser caching', async () => {
+test('the read-only route returns only aggregate data and forbids browser caching', async t => {
   let route;
-  apply({ connection: { fetch: { register: r => { route = r; } } } });
+  apply({ effect: setup => t.after(setup()), connection: { fetch: { register: r => { route = r; } } } });
   assert.equal(route.path, '/api/local-system-monitor');
   assert.deepEqual(route.methods, ['GET']);
   const response = await route.fetch();
