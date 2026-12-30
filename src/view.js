@@ -29,6 +29,7 @@ export function monitorPlugin(React, dictionaries, css) {
     const paths = {
       monitor: 'M3.5 15.5a8 8 0 1 1 13 0zM10 11.5l4-4',
       close: 'M5 5l10 10M15 5 5 15',
+      chevron: 'M5 8l5 5 5-5',
       pulse: 'M1 10h4l3-7 4 14 3-7h4',
       down: 'M10 3v14m-6-6 6 6 6-6', up: 'M10 17V3M4 9l6-6 6 6',
     };
@@ -218,10 +219,35 @@ export function monitorPlugin(React, dictionaries, css) {
       'aria-describedby': `${ids}-${label}-help` },
       h('div', null, h('span', { id: `${ids}-${label}` }, t(label)),
         h('p', { id: `${ids}-${label}-help`, className: 'dsm-help' }, t(hint))),
-      h('div', { className: 'dsm-choices' }, values.map(value =>
+      h('div', { className: 'dsm-choices', style: { '--dsm-count': values.length, '--dsm-index': values.indexOf(current) } }, values.map(value =>
         h('label', { key: value },
           h('input', { type: 'radio', name: `${ids}-${label}`, value, checked: value === current, onChange: () => choose(value) }),
           h('span', null, typeof value === 'number' ? t('seconds', { n: value }) : t(value))))));
+  }
+
+  function MetricOption({ t, ids, metric, state, prefs, update, issue }) {
+    const { visible, colors } = prefs;
+    const checked = visible.includes(metric);
+    const locked = checked && visible.length === 1;
+    const { text, amount, power, status, warning } = reading(metric, state.data, colors);
+    const id = `${ids}-${metric}`;
+    const descriptions = [id];
+    if (issue === 'batteryReload' && checked) descriptions.push(`${ids}-reload`);
+    if (locked) descriptions.push(`${ids}-help`);
+    // The entire label is a hit target, while the switch keeps its 36×20 track.
+    return h('label', { className: 'dsm-option', title: locked ? t('keepMetric') : undefined },
+      h('span', null, t(metric)),
+      h('span', { className: 'dsm-detail', id, 'data-tone': status },
+        !state.data ? '—' : issue ? t(issue) : !available(metric, state) ? t('missing') :
+          metric === 'network' ? traffic(networkRates(state.data), t) :
+            h(React.Fragment, null, (amount || power) && h('span', { className: 'dsm-amount' }, amount || t(power)),
+              h('span', { className: 'dsm-number' }, text),
+              warning && h('span', { className: 'dsm-sr' }, t(warning)))),
+      h('button', { type: 'button', className: 'dsm-switch', role: 'switch', 'aria-checked': checked,
+        'aria-label': t(metric), 'aria-describedby': descriptions.join(' '),
+        disabled: locked,
+        onClick: () => update({ visible: checked ? visible.filter(key => key !== metric) : [...visible, metric] }),
+      }, h('span', { 'aria-hidden': true })));
   }
 
   function Controls({ t, state, settings, update }) {
@@ -229,42 +255,36 @@ export function monitorPlugin(React, dictionaries, css) {
     const { level, seconds, visible, colors } = prefs;
     const issue = batteryIssue(state.data);
     const showReloadHint = issue === 'batteryReload' && visible.includes('battery');
+    const notice = state.message || (!ready && status);
     const ids = React.useId();
-    return h('fieldset', { className: 'dsm-controls', disabled: !ready, 'aria-label': t('title') },
-      h('h3', null, t('appearance')),
-      h('p', { className: 'dsm-help dsm-scope' }, t('hostScope')),
-      h('div', { className: 'dsm-card' },
-        choices(t, ids, 'frequency', intervals, seconds, seconds => update({ seconds }), 'frequencyHint'),
-        choices(t, ids, 'detail', levels, level, level => update({ level }), `${level}Hint`),
-        h('div', { className: 'dsm-pref' },
-          h('div', null, h('label', { htmlFor: `${ids}-thresholds` }, t('thresholds')),
-            h('p', { id: `${ids}-thresholds-help`, className: 'dsm-help' }, t('thresholdsHint'))),
-          h('select', { id: `${ids}-thresholds`, value: colors, 'aria-describedby': `${ids}-thresholds-help`,
-            onChange: event => update({ colors: event.target.value }) },
-            Object.entries(thresholds).map(([value, limits]) => h('option', { key: value, value },
-              limits ? `${t(value)} · ${limits[0]}% / ${limits[1]}%` : t(value)))))),
-      h('h3', { id: `${ids}-items` }, t('items')),
-      h('div', { className: 'dsm-card', role: 'group', 'aria-labelledby': `${ids}-items`, 'aria-describedby': `${ids}-help` },
-        metrics.map(key => {
-          const checked = visible.includes(key);
-          const locked = checked && visible.length === 1;
-          const { text, amount, power, status } = reading(key, state.data, colors);
-          const description = key === 'battery' && showReloadHint ? `${ids}-battery ${ids}-reload` : `${ids}-${key}`;
-          return h('label', { className: 'dsm-option', key },
-            h('input', { type: 'checkbox', checked, disabled: locked, 'aria-label': t(key),
-              'aria-describedby': description, onChange: () =>
-              update({ visible: checked ? visible.filter(k => k !== key) : [...visible, key] }) }),
-            h('span', null, t(key)), h('span', { className: 'dsm-detail', id: `${ids}-${key}`, 'data-tone': status },
-              !state.data ? '—' : key === 'battery' && issue ? t(issue) :
-              !available(key, state) ? t('missing') : key === 'network' ? traffic(networkRates(state.data), t) :
-                h(React.Fragment, null, (amount || power) && h('span', { className: 'dsm-amount' }, amount || t(power)),
-                  h('span', { className: 'dsm-number' }, text))));
-        })),
-      showReloadHint && h('p', { id: `${ids}-reload`, className: 'dsm-help', role: 'status' }, t('batteryReloadHint')),
-      h('p', { className: 'dsm-help', id: `${ids}-help` }, t('narrow')),
-      state.message && h('p', { className: 'dsm-help', role: 'status' }, t(state.message)),
+    return h('fieldset', { className: 'dsm-controls', disabled: !ready, 'aria-labelledby': `${ids}-title` },
+      h('header', { className: 'dsm-heading' },
+        h('h2', { id: `${ids}-title` }, t('title')),
+        notice && h('p', { className: 'dsm-help', role: 'status', 'data-status': notice }, t(notice))),
+      h('section', { className: 'dsm-group', 'aria-labelledby': `${ids}-appearance` },
+        h('h3', { id: `${ids}-appearance` }, t('appearance')),
+        h('div', { className: 'dsm-card' },
+          choices(t, ids, 'frequency', intervals, seconds, seconds => update({ seconds }), 'frequencyHint'),
+          choices(t, ids, 'detail', levels, level, level => update({ level }), `${level}Hint`),
+          h('div', { className: 'dsm-pref' },
+            h('div', null, h('label', { htmlFor: `${ids}-thresholds` }, t('thresholds')),
+              h('p', { id: `${ids}-thresholds-help`, className: 'dsm-help' }, t('thresholdsHint'))),
+            h('div', { className: 'dsm-selector' },
+              h('select', { id: `${ids}-thresholds`, value: colors, 'aria-describedby': `${ids}-thresholds-help`,
+                onChange: event => update({ colors: event.target.value }) },
+                Object.entries(thresholds).map(([value, limits]) => h('option', { key: value, value },
+                  limits ? `${t(value)} · ${limits[0]}% / ${limits[1]}%` : t(value)))),
+              icon('chevron', 16)))),
+        h('p', { className: 'dsm-help' }, t('hostScope'))),
+      h('section', { className: 'dsm-group', 'aria-labelledby': `${ids}-items`, 'aria-describedby': `${ids}-help` },
+        h('h3', { id: `${ids}-items` }, t('items')),
+        h('div', { className: 'dsm-card' }, metrics.map(metric => h(MetricOption, {
+          key: metric, t, ids, metric, state, prefs, update, issue: metric === 'battery' ? issue : null,
+        }))),
+        showReloadHint && h('p', { id: `${ids}-reload`, className: 'dsm-help', role: 'status' }, t('batteryReloadHint')),
+        h('p', { className: 'dsm-help', id: `${ids}-help` }, t('narrow'))),
       h('div', { className: 'dsm-footer' },
-        h('span', { role: 'status', 'aria-live': 'polite' }, t(status)),
+        h('span', { role: 'status', 'data-status': status }, ready && t(status)),
         h('button', { type: 'button', disabled: status === 'saving', onClick: () => update(defaults) }, t('reset'))));
   }
 

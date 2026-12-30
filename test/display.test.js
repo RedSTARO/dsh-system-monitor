@@ -117,7 +117,7 @@ test('battery shows charge remaining and warns only on depletion, not high charg
 
 test('thresholds, units and localized labels support every display option', () => {
   assert.deepEqual(Object.keys(en.ui).sort(), Object.keys(zh.ui).sort());
-  for (const key of [...metrics, 'charging', 'discharging', 'full', 'notCharging', 'lowBattery', 'criticalBattery']) {
+  for (const key of [...metrics, 'keepMetric', 'charging', 'discharging', 'full', 'notCharging', 'lowBattery', 'criticalBattery']) {
     assert.ok(en.ui[key] && zh.ui[key]);
   }
   assert.equal(tone(79, 'normal'), 'normal');
