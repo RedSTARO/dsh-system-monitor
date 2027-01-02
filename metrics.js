@@ -1,9 +1,8 @@
 import { readdir, readFile, statfs } from 'node:fs/promises';
 import { cpus, freemem, totalmem } from 'node:os';
+import { createBsdReader } from './bsd.js';
 import { createWindowsReader } from './windows.js';
 
-const linux = process.platform === 'linux' || process.platform === 'android';
-const root = process.platform === 'win32' ? `${process.env.SystemDrive || 'C:'}\\` : '/';
 const text = path => readFile(path, 'utf8').catch(() => null);
 
 export function cpuTimes(stat) {
@@ -13,14 +12,14 @@ export function cpuTimes(stat) {
   return { total: fields.reduce((a, b) => a + b), idle: fields[3] + (fields[4] ?? 0) };
 }
 
-function osTimes() {
+function osTimes(platform) {
   const cores = cpus();
   if (!cores.length) return null;
   let idle = 0, total = 0;
   for (const { times: t } of cores) {
     idle += t.idle;
     // Windows reports interrupt time as part of kernel (sys) time already.
-    total += t.idle + t.user + t.nice + t.sys + (process.platform === 'win32' ? 0 : t.irq);
+    total += t.idle + t.user + t.nice + t.sys + (platform === 'win32' ? 0 : t.irq);
   }
   return { total, idle };
 }
@@ -106,7 +105,9 @@ export async function readBattery(directory = '/sys/class/power_supply') {
   return null;
 }
 
-export async function readHost(windows) {
+export async function readHost(reader, platform = process.platform) {
+  const linux = platform === 'linux' || platform === 'android';
+  const root = platform === 'win32' ? `${process.env.SystemDrive || 'C:'}\\` : '/';
   const [stat, mem, dev, gpu, disk, battery, extra] = await Promise.all([
     linux ? text('/proc/stat') : null,
     linux ? text('/proc/meminfo') : null,
@@ -114,13 +115,13 @@ export async function readHost(windows) {
     linux ? readGpu() : null,
     statfs(root).then(s => capacity(s.blocks * s.bsize, s.bfree * s.bsize)).catch(() => null),
     linux ? readBattery() : null,
-    windows?.read(),
+    reader?.read(),
   ]);
   let cpu = cpuTimes(stat);
   let memory = memoryInfo(mem);
   if (cpu) cpu.source = 'proc';
   else {
-    try { cpu = osTimes(); } catch { /* CPU data unavailable. */ }
+    try { cpu = osTimes(platform); } catch { /* CPU data unavailable. */ }
   }
   if (!memory) {
     try { memory = capacity(totalmem(), freemem()); } catch { /* Memory data unavailable. */ }
@@ -131,8 +132,11 @@ export async function readHost(windows) {
 // Share one baseline across tabs. Use actual elapsed time, never the requested
 // refresh interval. A long pause (background tab, sleep) needs a fresh baseline.
 export function createSampler(read, now = () => performance.now()) {
-  const windows = !read && process.platform === 'win32' ? createWindowsReader() : null;
-  read ??= () => readHost(windows);
+  let reader;
+  if (!read) {
+    reader = process.platform === 'win32' ? createWindowsReader() : createBsdReader(process.platform);
+    read = () => readHost(reader);
+  }
   let last, cached, pending;
   async function measure() {
     const data = await read();
@@ -157,6 +161,6 @@ export function createSampler(read, now = () => performance.now()) {
     pending = measure().finally(() => { pending = undefined; });
     return pending;
   }
-  sample.dispose = () => windows?.dispose();
+  sample.dispose = () => reader?.dispose();
   return sample;
 }

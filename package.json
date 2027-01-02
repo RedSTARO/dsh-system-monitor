@@ -10,7 +10,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "metrics.js", "settings.js", "windows.js", "windows.cs", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "build.mjs", "src", "test"],
+  "files": ["index.js", "metrics.js", "settings.js", "bsd.js", "windows.js", "windows.cs", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "build.mjs", "src", "test"],
   "scripts": { "build": "node build.mjs", "test": "node build.mjs --check && node --test test/*.test.js" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
